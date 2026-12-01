@@ -108,11 +108,12 @@ export function daysSince(iso: string | null): number {
  *  - 空：Zotero profile 目录（ProfD）。
  */
 function getMemoryDir(): any {
-  const savePath = (getPref("localSavePath") as string || "").trim();
+  const savePath = ((getPref("localSavePath") as string) || "").trim();
   if (savePath) {
     const nsIFile = (Components as any).interfaces.nsIFile;
-    const file = (Components as any).classes["@mozilla.org/file/local;1"]
-      .createInstance(nsIFile);
+    const file = (Components as any).classes[
+      "@mozilla.org/file/local;1"
+    ].createInstance(nsIFile);
     try {
       file.initWithPath(savePath);
       if (file.isDirectory()) {
@@ -124,8 +125,9 @@ function getMemoryDir(): any {
       // 非法路径 → 回退默认
     }
   }
-  const dirSvc = (Components as any).classes["@mozilla.org/file/directory_service;1"]
-    .getService((Components as any).interfaces.nsIProperties);
+  const dirSvc = (Components as any).classes[
+    "@mozilla.org/file/directory_service;1"
+  ].getService((Components as any).interfaces.nsIProperties);
   return dirSvc.get("ProfD", (Components as any).interfaces.nsIFile);
 }
 
@@ -148,7 +150,16 @@ function getBackupFile(): any {
 /* ------------------------------------------------------------------ */
 
 function emptyMemory(): ReciteMemory {
-  return { version: 1, words: {}, stats: { streak: 0, lastStudyDay: "", todayCount: 0, todayScores: { good: 0, hard: 0, again: 0 } } };
+  return {
+    version: 1,
+    words: {},
+    stats: {
+      streak: 0,
+      lastStudyDay: "",
+      todayCount: 0,
+      todayScores: { good: 0, hard: 0, again: 0 },
+    },
+  };
 }
 
 /** 读取记忆；文件不存在或损坏时返回空记忆（不抛错）。 */
@@ -156,44 +167,74 @@ export async function loadMemory(): Promise<ReciteMemory> {
   const file = getMemoryFile();
   if (!file.exists()) return emptyMemory();
   try {
-    const raw = String(await Zotero.File.getContentsAsync(file) || "");
+    const raw = String((await Zotero.File.getContentsAsync(file)) || "");
     const parsed = JSON.parse(raw) as ReciteMemory;
     if (!parsed || typeof parsed !== "object" || !parsed.words) {
       return emptyMemory();
     }
     parsed.stats = parsed.stats || { streak: 0, lastStudyDay: "" };
-    if (typeof parsed.stats.todayCount !== "number") parsed.stats.todayCount = 0;
-    parsed.stats.todayScores = parsed.stats.todayScores || { good: 0, hard: 0, again: 0 };
+    if (typeof parsed.stats.todayCount !== "number")
+      parsed.stats.todayCount = 0;
+    parsed.stats.todayScores = parsed.stats.todayScores || {
+      good: 0,
+      hard: 0,
+      again: 0,
+    };
     return parsed;
   } catch (e: any) {
     try {
-      Zotero.debug(`[hover-translate-eudic/recite] loadMemory error: ${e?.message || e}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/recite] loadMemory error: ${e?.message || e}`,
+      );
+    } catch {
+      /* ignore */
+    }
     return emptyMemory();
   }
 }
 
 /** 写入记忆（UTF-8 无 BOM，JSON 美化 2 空格）。 */
-export async function saveMemory(m: ReciteMemory): Promise<void> {
+async function writeMemory(m: ReciteMemory): Promise<void> {
   const file = getMemoryFile();
   await Zotero.File.putContentsAsync(file, JSON.stringify(m, null, 2), "UTF-8");
+}
+
+// 所有“读取最新文件 → 修改 → 保存”共用一条队列，避免评分、例句上下文和
+// 删除记忆并发时用各自的旧快照互相覆盖。失败不会卡住后续操作。
+let memoryMutationQueue: Promise<void> = Promise.resolve();
+
+/**
+ * 串行修改最新记忆。mutator 返回 false 时跳过写盘，其余情况保存。
+ * 不要在一个 mutator 内再次调用本函数，以免等待自身造成死锁。
+ */
+export async function mutateMemory(
+  mutator: (memory: ReciteMemory) => void | boolean | Promise<void | boolean>,
+): Promise<void> {
+  const operation = memoryMutationQueue.then(async () => {
+    const memory = await loadMemory();
+    const shouldSave = await mutator(memory);
+    if (shouldSave !== false) await writeMemory(memory);
+  });
+  memoryMutationQueue = operation.catch(() => undefined);
+  return operation;
 }
 
 /** 删除某个词条的背诵记忆（生词本删除词条时同步调用，避免重新添加时恢复旧状态）。 */
 export async function forgetWord(word: string): Promise<void> {
   const key = word.trim().toLowerCase();
   if (!key) return;
-  const m = await loadMemory();
-  if (!(key in m.words)) return; // 无该词记忆，无需写盘
-  delete m.words[key];
-  await saveMemory(m);
+  await mutateMemory((m) => {
+    if (!(key in m.words)) return false;
+    delete m.words[key];
+    return true;
+  });
 }
 
 /** 备份当前记忆为 .bak（覆盖式）。 */
 export async function backupMemory(): Promise<void> {
   const src = getMemoryFile();
   if (!src.exists()) return;
-  const raw = String(await Zotero.File.getContentsAsync(src) || "");
+  const raw = String((await Zotero.File.getContentsAsync(src)) || "");
   await Zotero.File.putContentsAsync(getBackupFile(), raw, "UTF-8");
 }
 
@@ -201,7 +242,7 @@ export async function backupMemory(): Promise<void> {
 export function initWordMemory(): WordMemory {
   return {
     s: 0,
-    d: 5,          // 难度初值取中位
+    d: 5, // 难度初值取中位
     r: 0,
     lastReview: null,
     due: localDate(),
@@ -218,24 +259,32 @@ export function initWordMemory(): WordMemory {
  *  - 有记录时仅覆盖 ctx（词已学过则保留进度）；
  *  - ctx 为空时不写入。
  */
-export async function setWordCtx(word: string, ctx: string, hitWord?: string): Promise<void> {
+export async function setWordCtx(
+  word: string,
+  ctx: string,
+  hitWord?: string,
+): Promise<void> {
   const text = (ctx || "").trim().replace(/\s+/g, " ");
   const hit = (hitWord || "").trim().replace(/\s+/g, " ");
   if (!text) return;
   const key = word.toLowerCase();
   try {
-    const memory = await loadMemory();
-    const m = memory.words[key] ?? initWordMemory();
-    if (m.ctx !== text || (hit && m.ctxHit !== hit)) {
+    await mutateMemory((memory) => {
+      const m = memory.words[key] ?? initWordMemory();
+      if (m.ctx === text && (!hit || m.ctxHit === hit)) return false;
       m.ctx = text;
       if (hit) m.ctxHit = hit;
       memory.words[key] = m;
-      await saveMemory(memory);
-    }
+      return true;
+    });
   } catch (e: any) {
     try {
-      Zotero.debug(`[hover-translate-eudic/recite] setWordCtx error: ${e?.message || e}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/recite] setWordCtx error: ${e?.message || e}`,
+      );
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -252,7 +301,7 @@ export function updateStreak(m: ReciteMemory): void {
   const today = localDate();
   if (m.stats.lastStudyDay === today) return;
   const yesterday = addDays(today, -1);
-  m.stats.streak = (m.stats.lastStudyDay === yesterday) ? m.stats.streak + 1 : 1;
+  m.stats.streak = m.stats.lastStudyDay === yesterday ? m.stats.streak + 1 : 1;
   m.stats.lastStudyDay = today;
   // 跨天：重置今日已背计数与今日评分统计
   m.stats.todayCount = 0;

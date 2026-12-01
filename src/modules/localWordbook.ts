@@ -37,14 +37,19 @@ const MAX_TRIES = 3;
  * - If localSavePath is empty → Zotero profile directory + DEFAULT_FILENAME.
  */
 function getWordbookFile(): any {
-  const savePath = (getPref("localSavePath") as string || "").trim();
+  const savePath = ((getPref("localSavePath") as string) || "").trim();
   if (savePath) {
     const nsIFile = (Components as any).interfaces.nsIFile;
-    const file = (Components as any).classes["@mozilla.org/file/local;1"]
-      .createInstance(nsIFile);
+    const file = (Components as any).classes[
+      "@mozilla.org/file/local;1"
+    ].createInstance(nsIFile);
     try {
       file.initWithPath(savePath);
-      if (file.isDirectory() || savePath.endsWith("\\") || savePath.endsWith("/")) {
+      if (
+        file.isDirectory() ||
+        savePath.endsWith("\\") ||
+        savePath.endsWith("/")
+      ) {
         file.append(DEFAULT_FILENAME);
       }
       return file;
@@ -53,9 +58,13 @@ function getWordbookFile(): any {
     }
   }
   // Default: Zotero profile directory
-  const dirSvc = (Components as any).classes["@mozilla.org/file/directory_service;1"]
-    .getService((Components as any).interfaces.nsIProperties);
-  const profileDir = dirSvc.get("ProfD", (Components as any).interfaces.nsIFile);
+  const dirSvc = (Components as any).classes[
+    "@mozilla.org/file/directory_service;1"
+  ].getService((Components as any).interfaces.nsIProperties);
+  const profileDir = dirSvc.get(
+    "ProfD",
+    (Components as any).interfaces.nsIFile,
+  );
   profileDir.append(DEFAULT_FILENAME);
   return profileDir;
 }
@@ -76,14 +85,17 @@ async function readContent(file: any): Promise<string> {
   if (!file.exists()) return "";
   try {
     // Zotero 7+ async API
-    return mergeQuotedNewlines(stripBom(String(await Zotero.File.getContentsAsync(file) || "")));
+    return mergeQuotedNewlines(
+      stripBom(String((await Zotero.File.getContentsAsync(file)) || "")),
+    );
   } catch {
     // Fallback: synchronous stream read
     try {
-      const istream = (Components as any).classes["@mozilla.org/network/file-input-stream;1"]
-        .createInstance((Components as any).interfaces.nsIFileInputStream);
+      const istream = (Components as any).classes[
+        "@mozilla.org/network/file-input-stream;1"
+      ].createInstance((Components as any).interfaces.nsIFileInputStream);
       istream.init(file, 0x01, 0o444, 0);
-      const content = Zotero.File.getContents(istream) as string || "";
+      const content = (Zotero.File.getContents(istream) as string) || "";
       istream.close();
       return mergeQuotedNewlines(stripBom(content));
     } catch {
@@ -134,7 +146,10 @@ function mergeQuotedNewlines(content: string): string {
         }
       } else if (ch === "\r" || ch === "\n") {
         // 引号字段内的换行 → 空格（连续 \r\n 合并为一个空格）
-        if (!(out.endsWith(" ") && (content[i - 1] === "\r" || content[i - 1] === "\n"))) {
+        if (!(
+          out.endsWith(" ") &&
+          (content[i - 1] === "\r" || content[i - 1] === "\n")
+        )) {
           out += " ";
         }
       } else {
@@ -148,10 +163,44 @@ function mergeQuotedNewlines(content: string): string {
   return out;
 }
 
+/**
+ * Split CSV into logical records. Newlines inside quoted fields are data, not
+ * record separators; CRLF outside quotes is consumed as one separator.
+ */
+function splitCsvRecords(content: string): string[] {
+  const records: string[] = [];
+  let current = "";
+  let inQ = false;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '"') {
+      current += ch;
+      if (inQ && content[i + 1] === '"') {
+        current += content[++i];
+      } else {
+        inQ = !inQ;
+      }
+    } else if ((ch === "\n" || ch === "\r") && !inQ) {
+      if (ch === "\r" && content[i + 1] === "\n") i++;
+      records.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current) records.push(current);
+  return records;
+}
+
 /** Escape a single CSV field. */
 function esc(val: unknown): string {
   const s = val == null ? "" : String(val);
-  if (s.includes(",") || s.includes('"') || s.includes("\n") || s.includes("\r")) {
+  if (
+    s.includes(",") ||
+    s.includes('"') ||
+    s.includes("\n") ||
+    s.includes("\r")
+  ) {
     return '"' + s.replace(/"/g, '""') + '"';
   }
   return s;
@@ -208,6 +257,78 @@ function splitCsvLine(line: string): string[] {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Serialized mutations + content cache                              */
+/* ------------------------------------------------------------------ */
+
+interface WordbookSnapshot {
+  content: string; // 不带 BOM，与 readContent 一致
+  words: Set<string>;
+  signature: string;
+}
+const snapshotCache = new Map<string, WordbookSnapshot>();
+let mutationQueue: Promise<void> = Promise.resolve();
+
+function enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = mutationQueue.then(operation, operation);
+  mutationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function fileKey(file: any): string {
+  return String(file?.path || file?.nativePath || "default");
+}
+
+function fileSignature(file: any): string | null {
+  try {
+    if (!file.exists()) return "missing";
+    const mtime = Number(file.lastModifiedTime);
+    const size = Number(file.fileSize);
+    if (!Number.isFinite(mtime) || !Number.isFinite(size)) return null;
+    return `${mtime}:${size}`;
+  } catch {
+    return null;
+  }
+}
+
+function wordsFromContent(content: string): Set<string> {
+  const words = new Set<string>();
+  let headerSeen = false;
+  for (const line of splitCsvRecords(content)) {
+    if (!headerSeen && isHeaderLine(line)) {
+      headerSeen = true;
+      continue;
+    }
+    const word = extractWordFromLine(line).toLowerCase();
+    if (word) words.add(word);
+  }
+  return words;
+}
+
+async function readSnapshot(file: any): Promise<WordbookSnapshot> {
+  const key = fileKey(file);
+  const signature = fileSignature(file);
+  const cached = snapshotCache.get(key);
+  if (cached && signature && cached.signature === signature) return cached;
+  const content = await readContent(file);
+  const snapshot: WordbookSnapshot = {
+    content,
+    words: wordsFromContent(content),
+    signature: fileSignature(file) || "",
+  };
+  if (snapshot.signature) snapshotCache.set(key, snapshot);
+  return snapshot;
+}
+
+function cacheSnapshot(file: any, content: string, words: Set<string>): void {
+  const signature = fileSignature(file);
+  if (!signature) return;
+  snapshotCache.set(fileKey(file), { content, words, signature });
+}
+
+/* ------------------------------------------------------------------ */
 /*  Public API                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -227,76 +348,79 @@ export async function addWord(params: {
   tries?: number;
   src?: string;
 }): Promise<boolean> {
-  try {
-    const file = getWordbookFile();
-    let content = await readContent(file);
-    const existing = new Set<string>();
+  return enqueueMutation(async () => {
+    try {
+      const file = getWordbookFile();
+      const snapshot = await readSnapshot(file);
+      let content = snapshot.content;
+      // 复制集合，缓存不会因后续失败写入而被污染。
+      const existing = new Set(snapshot.words);
 
-    if (content) {
-      // Build set of existing words for dedup
-      const lines = content.split("\n");
-      let headerSeen = false;
-      for (const line of lines) {
-        if (!headerSeen && isHeaderLine(line)) {
-          headerSeen = true;
-          continue;
-        }
-        const w = extractWordFromLine(line).toLowerCase();
-        if (w) existing.add(w);
+      if (existing.has(params.word.toLowerCase())) {
+        return true; // already present, not an error
       }
-    }
 
-    if (existing.has(params.word.toLowerCase())) {
-      return true; // already present, not an error
-    }
+      const add_time = new Date().toISOString().replace("T", " ").slice(0, 19);
+      const status = params.status === "failed" ? "failed" : "";
+      const tries =
+        params.status === "failed" ? Math.max(1, Number(params.tries) || 1) : 0;
+      const row = [
+        esc(flattenText(params.word)),
+        esc(flattenText(params.phon)),
+        esc(flattenText(params.exp)),
+        esc(add_time),
+        esc(status),
+        tries ? String(tries) : "",
+        esc(flattenText(params.src)),
+      ];
+      const line = row.join(",");
 
-    const add_time = new Date().toISOString().replace("T", " ").slice(0, 19);
-    const status = params.status === "failed" ? "failed" : "";
-    const tries = params.status === "failed"
-      ? Math.max(1, Number(params.tries) || 1)
-      : 0;
-    const row = [
-      esc(flattenText(params.word)),
-      esc(flattenText(params.phon)),
-      esc(flattenText(params.exp)),
-      esc(add_time),
-      esc(status),
-      tries ? String(tries) : "",
-      esc(flattenText(params.src)),
-    ];
-    const line = row.join(",");
-
-    // 写入时始终以 UTF-8 BOM 开头：
-    //  - 新文件：BOM + header；
-    //  - 存量文件（readContent 已剥离 BOM）：补回 BOM。
-    // 无 BOM 的 UTF-8 CSV 会被 Excel/WPS 按系统 ANSI(GBK) 解码导致中文乱码，
-    // 因此即使是历史遗留的无 BOM 文件，下次写入也会自动修复。
-    // 存量文件若还是旧 4 列表头，统一升级为新表头（数据行不变）。
-    if (!content) {
-      content = "\uFEFF" + CSV_HEADER + "\n";
-    } else {
-      const firstLine = (content.split("\n")[0] || "").replace(/^\uFEFF/, "").trim();
-      if (firstLine && isHeaderLine(firstLine) && firstLine !== CSV_HEADER) {
-        content = "\uFEFF" + CSV_HEADER + "\n" + content.split("\n").slice(1).join("\n");
+      // 写入时始终以 UTF-8 BOM 开头：
+      //  - 新文件：BOM + header；
+      //  - 存量文件（readContent 已剥离 BOM）：补回 BOM。
+      // 无 BOM 的 UTF-8 CSV 会被 Excel/WPS 按系统 ANSI(GBK) 解码导致中文乱码，
+      // 因此即使是历史遗留的无 BOM 文件，下次写入也会自动修复。
+      // 存量文件若还是旧 4 列表头，统一升级为新表头（数据行不变）。
+      if (!content) {
+        content = "\uFEFF" + CSV_HEADER + "\n";
       } else {
-        content = "\uFEFF" + content;
+        const firstLine = (splitCsvRecords(content)[0] || "")
+          .replace(/^\uFEFF/, "")
+          .trim();
+        if (firstLine && isHeaderLine(firstLine) && firstLine !== CSV_HEADER) {
+          content =
+            "\uFEFF" +
+            CSV_HEADER +
+            "\n" +
+            splitCsvRecords(content).slice(1).join("\n");
+        } else if (firstLine && !isHeaderLine(firstLine)) {
+          content = "\uFEFF" + CSV_HEADER + "\n" + content;
+        } else {
+          content = "\uFEFF" + content;
+        }
       }
-    }
-    // Ensure trailing newline before appending
-    if (!content.endsWith("\n")) content += "\n";
-    content += line + "\n";
+      // Ensure trailing newline before appending
+      if (!content.endsWith("\n")) content += "\n";
+      content += line + "\n";
 
-    await Zotero.File.putContentsAsync(file, content, "UTF-8");
-    Zotero.debug(`[hover-translate-eudic/local] saved word: "${params.word}" (status=${status || "ok"})`);
-    // 翻译失败（如离线）时弹窗提醒，联网重启后 Zotero 会自动重试补全
-    if (status === "failed") {
-      localNotify(`已添加，联网重启后自动重试补全：${params.word}`);
+      await Zotero.File.putContentsAsync(file, content, "UTF-8");
+      existing.add(params.word.toLowerCase());
+      cacheSnapshot(file, content.replace(/^\uFEFF/, ""), existing);
+      Zotero.debug(
+        `[hover-translate-eudic/local] saved word: "${params.word}" (status=${status || "ok"})`,
+      );
+      // 翻译失败（如离线）时弹窗提醒，联网重启后 Zotero 会自动重试补全
+      if (status === "failed") {
+        localNotify(`已添加，联网重启后自动重试补全：${params.word}`);
+      }
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/local] addWord error: ${e?.message || e}`,
+      );
+      return false;
     }
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/local] addWord error: ${e?.message || e}`);
-    return false;
-  }
+  });
 }
 
 /**
@@ -305,13 +429,21 @@ export async function addWord(params: {
  * 兼容旧 4 列（无 status/tries）与新 6/7 列文件。
  */
 export async function getWords(): Promise<
-  { word: string; phon: string; exp: string; add_time: string; status: string; tries: number; src: string }[]
+  {
+    word: string;
+    phon: string;
+    exp: string;
+    add_time: string;
+    status: string;
+    tries: number;
+    src: string;
+  }[]
 > {
   const file = getWordbookFile();
-  const content = await readContent(file);
+  const content = (await readSnapshot(file)).content;
   if (!content) return [];
 
-  const lines = content.split("\n");
+  const lines = splitCsvRecords(content);
   const results: any[] = [];
   let headerSeen = false;
 
@@ -322,8 +454,7 @@ export async function getWords(): Promise<
       headerSeen = true;
       continue;
     }
-    if (!headerSeen) continue;
-
+    // 无表头的历史文件也把首行当数据读取，不能整表跳过。
     const cols = splitCsvLine(trimmed);
     const status = String(cols[4] || "").trim();
     const tries = Number.parseInt(String(cols[5] || "0"), 10) || 0;
@@ -356,7 +487,9 @@ function localNotify(message: string): void {
     (pw as any).progress = line;
     line.setProgress(100);
     pw.startCloseTimer(4000);
-  } catch { /* 通知失败不影响主流程 */ }
+  } catch {
+    /* 通知失败不影响主流程 */
+  }
 }
 
 /**
@@ -365,48 +498,67 @@ function localNotify(message: string): void {
  */
 async function updateWord(
   word: string,
-  patch: { phon?: string; exp?: string; status?: string; tries?: number; src?: string },
+  patch: {
+    phon?: string;
+    exp?: string;
+    status?: string;
+    tries?: number;
+    src?: string;
+  },
 ): Promise<boolean> {
-  try {
-    const file = getWordbookFile();
-    const content = await readContent(file);
-    if (!content) return false;
+  return enqueueMutation(async () => {
+    try {
+      const file = getWordbookFile();
+      snapshotCache.delete(fileKey(file));
+      const content = await readContent(file);
+      if (!content) return false;
 
-    const lines = content.split("\n");
-    const target = String(word || "").toLowerCase();
-    let changed = false;
+      const lines = splitCsvRecords(content);
+      const target = String(word || "").toLowerCase();
+      let changed = false;
 
-    const newLines = lines.map((line, idx) => {
-      if (idx === 0 && isHeaderLine(line)) return line; // 表头保留
-      const cols = splitCsvLine(line);
-      const w = (cols[0] || "").trim().toLowerCase();
-      if (!w || w !== target) return line;
-      changed = true;
-      const curStatus = String(cols[4] || "").trim();
-      const curTries = Number.parseInt(String(cols[5] || "0"), 10) || 0;
-      const status = patch.status !== undefined ? patch.status : curStatus;
-      const tries = patch.tries !== undefined ? patch.tries : curTries;
-      const newCols = [
-        cols[0], // word（保持原样）
-        patch.phon !== undefined ? flattenText(patch.phon) : (cols[1] || ""),
-        patch.exp !== undefined ? flattenText(patch.exp) : (cols[2] || ""),
-        cols[3] || "", // add_time 保持
-        esc(status),
-        tries ? String(tries) : "",
-        patch.src !== undefined ? esc(flattenText(patch.src)) : (cols[6] !== undefined ? (cols[6] || "").trim() : ""),
-      ];
-      return newCols.join(",");
-    });
+      const newLines = lines.map((line, idx) => {
+        if (idx === 0 && isHeaderLine(line)) return line; // 表头保留
+        const cols = splitCsvLine(line);
+        const w = (cols[0] || "").trim().toLowerCase();
+        if (!w || w !== target) return line;
+        changed = true;
+        const curStatus = String(cols[4] || "").trim();
+        const curTries = Number.parseInt(String(cols[5] || "0"), 10) || 0;
+        const status = patch.status !== undefined ? patch.status : curStatus;
+        const tries = patch.tries !== undefined ? patch.tries : curTries;
+        const newCols = [
+          esc(cols[0] || ""),
+          esc(
+            patch.phon !== undefined ? flattenText(patch.phon) : cols[1] || "",
+          ),
+          esc(patch.exp !== undefined ? flattenText(patch.exp) : cols[2] || ""),
+          esc(cols[3] || ""), // add_time 保持
+          esc(status),
+          tries ? String(tries) : "",
+          esc(
+            patch.src !== undefined
+              ? flattenText(patch.src)
+              : cols[6] !== undefined
+                ? (cols[6] || "").trim()
+                : "",
+          ),
+        ];
+        return newCols.join(",");
+      });
 
-    if (!changed) return false;
-    // 保持 BOM 前缀
-    const out = "\uFEFF" + newLines.join("\n");
-    await Zotero.File.putContentsAsync(file, out, "UTF-8");
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/local] updateWord error: ${e?.message || e}`);
-    return false;
-  }
+      if (!changed) return false;
+      // 保持 BOM 前缀
+      const out = "\uFEFF" + newLines.join("\n");
+      await Zotero.File.putContentsAsync(file, out, "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/local] updateWord error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /**
@@ -418,45 +570,58 @@ export async function updateWordByIndex(
   index: number,
   patch: { word?: string; phon?: string; exp?: string; src?: string },
 ): Promise<boolean> {
-  try {
-    const file = getWordbookFile();
-    const content = await readContent(file);
-    if (!content) return false;
+  return enqueueMutation(async () => {
+    try {
+      const file = getWordbookFile();
+      snapshotCache.delete(fileKey(file));
+      const content = await readContent(file);
+      if (!content) return false;
 
-    const lines = content.split("\n");
-    const dataLines: { raw: string; idx: number }[] = [];
-    let headerSeen = false;
-    lines.forEach((line, li) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      if (!headerSeen && isHeaderLine(trimmed)) {
-        headerSeen = true;
-        return;
-      }
-      if (headerSeen) dataLines.push({ raw: line, idx: li });
-    });
+      const lines = splitCsvRecords(content);
+      const dataLines: { raw: string; idx: number }[] = [];
+      let headerSeen = false;
+      lines.forEach((line, li) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        if (!headerSeen && isHeaderLine(trimmed)) {
+          headerSeen = true;
+          return;
+        }
+        dataLines.push({ raw: line, idx: li });
+      });
 
-    if (index < 0 || index >= dataLines.length) return false;
-    const target = dataLines[index];
-    const cols = splitCsvLine(target.raw);
-    const newCols = [
-      esc(flattenText(patch.word !== undefined ? patch.word : (cols[0] || ""))),
-      esc(flattenText(patch.phon !== undefined ? patch.phon : (cols[1] || ""))),
-      esc(flattenText(patch.exp !== undefined ? patch.exp : (cols[2] || ""))),
-      cols[3] || "", // add_time 保持
-      cols[4] !== undefined ? (cols[4] || "").trim() : "", // status 保持
-      cols[5] !== undefined ? (cols[5] || "").trim() : "", // tries 保持
-      esc(flattenText(patch.src !== undefined ? patch.src : (cols[6] !== undefined ? (cols[6] || "").trim() : ""))),
-    ];
-    lines[target.idx] = newCols.join(",");
+      if (index < 0 || index >= dataLines.length) return false;
+      const target = dataLines[index];
+      const cols = splitCsvLine(target.raw);
+      const newCols = [
+        esc(flattenText(patch.word !== undefined ? patch.word : cols[0] || "")),
+        esc(flattenText(patch.phon !== undefined ? patch.phon : cols[1] || "")),
+        esc(flattenText(patch.exp !== undefined ? patch.exp : cols[2] || "")),
+        cols[3] || "", // add_time 保持
+        cols[4] !== undefined ? (cols[4] || "").trim() : "", // status 保持
+        cols[5] !== undefined ? (cols[5] || "").trim() : "", // tries 保持
+        esc(
+          flattenText(
+            patch.src !== undefined
+              ? patch.src
+              : cols[6] !== undefined
+                ? (cols[6] || "").trim()
+                : "",
+          ),
+        ),
+      ];
+      lines[target.idx] = newCols.join(",");
 
-    const out = "\uFEFF" + lines.join("\n");
-    await Zotero.File.putContentsAsync(file, out, "UTF-8");
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/local] updateWordByIndex error: ${e?.message || e}`);
-    return false;
-  }
+      const out = "\uFEFF" + lines.join("\n");
+      await Zotero.File.putContentsAsync(file, out, "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/local] updateWordByIndex error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /**
@@ -464,38 +629,78 @@ export async function updateWordByIndex(
  * index 为 getWords() 返回数组的下标（0-based，不含表头行）。
  */
 export async function deleteWordByIndex(index: number): Promise<boolean> {
-  try {
-    const file = getWordbookFile();
-    const content = await readContent(file);
-    if (!content) return false;
+  return enqueueMutation(async () => {
+    try {
+      const file = getWordbookFile();
+      snapshotCache.delete(fileKey(file));
+      const content = await readContent(file);
+      if (!content) return false;
 
-    const lines = content.split("\n");
-    let headerSeen = false;
-    let dataCount = 0;
-    let targetLineIdx = -1;
-    lines.forEach((line, li) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      if (!headerSeen && isHeaderLine(trimmed)) {
-        headerSeen = true;
-        return;
-      }
-      if (headerSeen) {
+      const lines = splitCsvRecords(content);
+      let headerSeen = false;
+      let dataCount = 0;
+      let targetLineIdx = -1;
+      lines.forEach((line, li) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        if (!headerSeen && isHeaderLine(trimmed)) {
+          headerSeen = true;
+          return;
+        }
         if (dataCount === index) targetLineIdx = li;
         dataCount++;
+      });
+
+      if (targetLineIdx < 0) return false;
+      lines.splice(targetLineIdx, 1);
+
+      const out = "\uFEFF" + lines.join("\n");
+      await Zotero.File.putContentsAsync(file, out, "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/local] deleteWordByIndex error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
+}
+
+/**
+ * 批量删除本地 CSV 词条：一次读取、一次写入，避免 N 次删除产生 O(N²) 磁盘 I/O。
+ * indexes 来自同一份 getWords() 快照；函数会去重并按记录位置倒序删除。
+ */
+export async function deleteWordsByIndexes(indexes: number[]): Promise<boolean> {
+  return enqueueMutation(async () => {
+    try {
+      const file = getWordbookFile();
+      snapshotCache.delete(fileKey(file));
+      const content = await readContent(file);
+      if (!content) return false;
+      const lines = splitCsvRecords(content);
+      const recordToDataIndex: number[] = [];
+      let headerSeen = false;
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) continue;
+        if (!headerSeen && isHeaderLine(trimmed)) {
+          headerSeen = true;
+          continue;
+        }
+        recordToDataIndex.push(i);
       }
-    });
-
-    if (targetLineIdx < 0) return false;
-    lines.splice(targetLineIdx, 1);
-
-    const out = "\uFEFF" + lines.join("\n");
-    await Zotero.File.putContentsAsync(file, out, "UTF-8");
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/local] deleteWordByIndex error: ${e?.message || e}`);
-    return false;
-  }
+      const unique = [...new Set(indexes)].sort((a, b) => b - a);
+      if (!unique.length || unique.some((i) => !Number.isInteger(i) || i < 0 || i >= recordToDataIndex.length)) {
+        return false;
+      }
+      for (const dataIndex of unique) lines.splice(recordToDataIndex[dataIndex], 1);
+      await Zotero.File.putContentsAsync(file, "\uFEFF" + lines.join("\n"), "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(`[hover-translate-eudic/local] deleteWordsByIndexes error: ${e?.message || e}`);
+      return false;
+    }
+  });
 }
 
 /**
@@ -509,22 +714,29 @@ export async function retryFailedLocalWords(): Promise<number> {
   const dbg = (m: string) => {
     try {
       Zotero.debug(`[hover-translate-eudic/local] retryFailedLocalWords: ${m}`);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   try {
     const entries = await getWords();
-    const pending = entries.filter((e: any) =>
-      !(e.exp || "").trim() && Number(e.tries || 0) < MAX_TRIES,
+    const pending = entries.filter(
+      (e: any) => !(e.exp || "").trim() && Number(e.tries || 0) < MAX_TRIES,
     );
     if (pending.length === 0) {
       dbg("no pending word (empty exp & tries<3), done");
       return 0;
     }
-    dbg(`found ${pending.length} pending: ${pending.map((p: any) => p.word).join(",")}`);
+    dbg(
+      `found ${pending.length} pending: ${pending.map((p: any) => p.word).join(",")}`,
+    );
     localNotify(`正在重试 ${pending.length} 个待处理生词`);
 
     let done = 0;
-    const resultCache = new Map<string, { ok: boolean; result: string; phon: string }>();
+    const resultCache = new Map<
+      string,
+      { ok: boolean; result: string; phon: string }
+    >();
     for (const entry of pending) {
       try {
         const word = String(entry.word || "").trim();
@@ -563,7 +775,9 @@ export async function retryFailedLocalWords(): Promise<number> {
     dbg(`done, completed=${done}/${pending.length}`);
     return done;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/local] retryFailedLocalWords error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/local] retryFailedLocalWords error: ${e?.message || e}`,
+    );
     return 0;
   }
 }

@@ -45,6 +45,7 @@ import { getString, getLocaleID } from "../utils/locale";
 import {
   getWords as getLocalWords,
   deleteWordByIndex as deleteLocalWordByIndex,
+  deleteWordsByIndexes as deleteLocalWordsByIndexes,
   updateWordByIndex as updateLocalWordByIndex,
 } from "./localWordbook";
 import {
@@ -309,28 +310,32 @@ function detectDark(): boolean {
  * 单靠 refresh 回调在"面板 hidden"或"跨窗口"场景可能失效（模块级 Map 隔离
  * 或 _forceRenderAll 跳过渲染），三层组合覆盖所有场景。
  */
-function refreshAllPanels(): void {
-  // ① Zotero 原生 Notifier：刷新所有窗口的 ItemPane（触发 ItemDetails.render）
-  try {
-    const Z = (globalThis as any).Zotero;
-    if (Z?.Notifier && typeof Z.Notifier.trigger === "function") {
-      Z.Notifier.trigger("refresh", "itempane", []).catch?.(() => {});
-    }
-  } catch { /* ignore */ }
-
-  // ② + ③ 遍历共享注册表：refresh 回调（强制重渲染）+ 直接重渲染（绕过隐藏状态）
+// 性能（v0.3.8）：连续快速加词时合并面板刷新，避免每个词都触发三层全量重绘
+// （Notifier refresh + refresh 回调 + rerender）。250ms 内多次调用只执行一次。
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+function refreshAllPanelsImpl(): void {
+  // 每个 section 只走一条直接重渲染通道。旧实现同时触发 Notifier、refresh
+  // 和 rerender，同一次数据变更会做 2–3 遍磁盘/数据库读取与 DOM 重建；
+  // 直接 rerender 本身不依赖 section 的 hidden/pending 状态。
   for (const [, entry] of getPanelEntries()) {
     try {
-      entry.refresh();
+      entry.rerender();
     } catch (e: any) {
       try {
-        Zotero.debug(`[hover-translate-eudic/panel] refresh error: ${e?.message || e}`);
+        Zotero.debug(`[hover-translate-eudic/panel] rerender error: ${e?.message || e}`);
       } catch { /* ignore */ }
     }
-    try {
-      entry.rerender();
-    } catch { /* ignore */ }
   }
+}
+
+function refreshAllPanels(): void {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    try {
+      refreshAllPanelsImpl();
+    } catch { /* ignore */ }
+  }, 250);
 }
 
 /** 导出：加词 / 编辑 / 删除等数据变更后，刷新所有窗口（主窗口 + PDF reader）的面板。 */
@@ -341,6 +346,8 @@ export { refreshAllPanels };
  *  2. matchMedia change 事件（Zotero 7 内部用 prefers-color-scheme 检测主题）
  *  3. 定时轮询兜底（zotero-style 等纯 CSS 主题插件不产生 DOM 属性变化，必须轮询检测） */
 let _themeTimer: ReturnType<typeof setInterval> | null = null;
+let _themeMedia: any = null;
+let _themeMediaHandler: (() => void) | null = null;
 let _lastDark: boolean | null = null;
 function startThemeWatcher(): void {
   try {
@@ -362,10 +369,12 @@ function startThemeWatcher(): void {
     try {
       const mql = mainWin.matchMedia("(prefers-color-scheme: dark)");
       if (mql && typeof mql.addEventListener === "function") {
-        mql.addEventListener("change", () => {
+        _themeMedia = mql;
+        _themeMediaHandler = () => {
           _lastDark = null;
           refreshAllPanels();
-        });
+        };
+        mql.addEventListener("change", _themeMediaHandler);
       }
     } catch { /* ignore */ }
     // 3) 定时轮询兜底：纯 CSS 主题切换（无属性变化）也能感知
@@ -392,6 +401,13 @@ function stopThemeWatcher(): void {
     _themeObserver?.disconnect();
   } catch { /* ignore */ }
   _themeObserver = null;
+  try {
+    if (_themeMedia && _themeMediaHandler) {
+      _themeMedia.removeEventListener?.("change", _themeMediaHandler);
+    }
+  } catch { /* ignore */ }
+  _themeMedia = null;
+  _themeMediaHandler = null;
   try {
     if (_themeTimer !== null) {
       clearInterval(_themeTimer);
@@ -1226,20 +1242,31 @@ function openEditTermDialog(
 
   const btnRow = el(mdoc, "div", { class: "hte-term-btnrow" });
   const saveBtn = el(mdoc, "button", { class: "hte-term-save hte-term-btn" }, ["保存"]);
+  let saving = false;
   saveBtn.addEventListener("click", async () => {
-    saveBtn.setAttribute("disabled", "true");
+    if (saving) return;
     const patch = {
       term: termInput.value.trim(),
       abbr: abbrInput.value.trim(),
       exp: expInput.value.trim(),
     };
-    overlay.remove();
     if (!patch.term) return;
+    saving = true;
+    saveBtn.setAttribute("disabled", "true");
+    cancelBtn.setAttribute("disabled", "true");
     let ok = false;
     try {
       const { updateTerminologyEntry } = await import("./terminology");
       ok = await updateTerminologyEntry(platform, idx, w.word, patch);
     } catch { /* ignore */ }
+    if (!ok) {
+      saving = false;
+      saveBtn.removeAttribute("disabled");
+      cancelBtn.removeAttribute("disabled");
+      try { (mdoc.defaultView as any)?.alert?.("保存失败，请检查术语库配置后重试。"); } catch { /* ignore */ }
+      return;
+    }
+    overlay.remove();
     if (ok) {
       // 术语注释同步：勾选「加入术语库时同步添加到注释」时,同步更新带术语
       // tag 的注释(参考生词卡片行为;用术语 tag 过滤,避免误伤同名词条
@@ -1257,12 +1284,12 @@ function openEditTermDialog(
     }
   });
   const cancelBtn = el(mdoc, "button", { class: "hte-term-cancel hte-term-btn" }, ["取消"]);
-  cancelBtn.addEventListener("click", () => overlay.remove());
+  cancelBtn.addEventListener("click", () => { if (!saving) overlay.remove(); });
   btnRow.append(cancelBtn, saveBtn);
   dlg.append(btnRow);
 
   overlay.addEventListener("click", (ev) => {
-    if (ev.target === overlay) overlay.remove();
+    if (ev.target === overlay && !saving) overlay.remove();
   });
   overlay.append(dlg);
   mountOverlay(doc, overlay);
@@ -1279,12 +1306,10 @@ function confirmDeleteTerm(
   idx: number,
 ): void {
   showConfirm(doc, body, "删除术语", `确定删除「${w.word}」吗？`, async () => {
-    let ok = false;
-    try {
-      const { deleteTerminologyEntry } = await import("./terminology");
-      ok = await deleteTerminologyEntry(platform, idx, w.word);
-    } catch { /* ignore */ }
-    if (ok) {
+    const { deleteTerminologyEntry } = await import("./terminology");
+    const ok = await deleteTerminologyEntry(platform, idx, w.word);
+    if (!ok) throw new Error(`删除术语失败：${w.word}`);
+    {
       // 术语注释同步：勾选「加入术语库时同步添加到注释」时,同步删除带术语
       // tag 的注释(参考生词卡片行为;用术语 tag 过滤避免误伤生词注释)。
       try {
@@ -1372,29 +1397,44 @@ function openEditDialog(
 
   const btnRow = el(mdoc, "div", { class: "hte-term-btnrow" });
   const saveBtn = el(mdoc, "button", { class: "hte-term-save hte-term-btn" }, [getString("hte-panel-edit-save")]);
+  let saving = false;
   saveBtn.addEventListener("click", async () => {
-    saveBtn.setAttribute("disabled", "true");
+    if (saving) return;
     const patch = {
       word: wordInput.value.trim(),
       phon: phonInput.value.trim(),
       exp: expInput.value.trim(),
     };
-    overlay.remove();
     if (!patch.word) return;
+    saving = true;
+    saveBtn.setAttribute("disabled", "true");
+    cancelBtn.setAttribute("disabled", "true");
     let ok = false;
-    if (platform === "local") {
-      ok = await updateLocalWordByIndex(idx, patch);
-    } else {
-      ok = await updateWordInNote(getNoteTitle(), w.word, patch);
+    try {
+      if (platform === "local") {
+        ok = await updateLocalWordByIndex(idx, patch);
+      } else {
+        ok = await updateWordInNote(getNoteTitle(), w.word, patch);
+      }
+    } catch { /* ignore */ }
+    if (!ok) {
+      saving = false;
+      saveBtn.removeAttribute("disabled");
+      cancelBtn.removeAttribute("disabled");
+      try { (mdoc.defaultView as any)?.alert?.("保存失败，请检查生词本配置后重试。"); } catch { /* ignore */ }
+      return;
     }
+    overlay.remove();
     if (ok) {
       // 同步注释：若该单词有匹配注释（加入生词本时同步添加到注释的），
       // 注释中的单词与翻译也一并更新（词形还原感知匹配，容错不抛错）。
       try {
-        await updateAnnotationsForWord(w.word, {
-          word: patch.word,
-          exp: patch.exp,
-        }, w.exp);
+        if (getPref("enableAnnotationSync")) {
+          await updateAnnotationsForWord(w.word, {
+            word: patch.word,
+            exp: patch.exp,
+          }, w.exp);
+        }
       } catch { /* ignore */ }
       // 刷新所有已注册面板：主窗口条目面板与 PDF reader 侧面板的条目 key
       // 可能不同（父条目 ID vs 附件 ID），仅刷 itemID 会导致另一侧不同步。
@@ -1402,12 +1442,12 @@ function openEditDialog(
     }
   });
   const cancelBtn = el(mdoc, "button", { class: "hte-term-cancel hte-term-btn" }, [getString("hte-panel-edit-cancel")]);
-  cancelBtn.addEventListener("click", () => overlay.remove());
+  cancelBtn.addEventListener("click", () => { if (!saving) overlay.remove(); });
   btnRow.append(cancelBtn, saveBtn);
   dlg.append(btnRow);
 
   overlay.addEventListener("click", (ev) => {
-    if (ev.target === overlay) overlay.remove();
+    if (ev.target === overlay && !saving) overlay.remove();
   });
   overlay.append(dlg);
   // 挂到主窗口 documentElement，覆盖整个窗口（含信息栏）
@@ -1434,15 +1474,16 @@ function confirmDelete(
     } else {
       ok = await deleteWordFromNote(getNoteTitle(), w.word);
     }
-    if (ok) {
+    if (!ok) throw new Error(`删除生词失败：${w.word}`);
+    {
       // 同步删除背诵记忆（FSRS 状态一并清理，避免重新添加该词时恢复旧记忆）
       try {
         const { forgetWord } = await import("./reciteMemory");
         await forgetWord(w.word);
       } catch { /* ignore */ }
-      // 同步删除注释：加入生词本时同步添加到注释的（词形还原感知匹配，容错不抛错）
+      // 同步删除注释：仅在当前仍开启生词注释同步时触碰 Zotero 注释。
       try {
-        await deleteAnnotationsForWord(w.word);
+        if (getPref("enableAnnotationSync")) await deleteAnnotationsForWord(w.word);
       } catch { /* ignore */ }
       // 刷新所有面板（主窗口 + PDF reader 侧），避免一侧不同步
       refreshAllPanels();
@@ -1466,7 +1507,7 @@ function confirmClear(
   showConfirm(doc, body, title, msg, async () => {
     if (mode === "terminology") {
       // 术语库清空：按平台遍历删除（local 按索引倒序，zotero 按 term）
-      let deletedTerms: string[] = [];
+      const deletedTerms: string[] = [];
       try {
         const { getTerminologyTerms, deleteTerminologyEntry } = await import("./terminology");
         const { platform: termPlatform, terms } = await getTerminologyTerms();
@@ -1489,16 +1530,22 @@ function confirmClear(
             .map(({ i }) => i)
             .sort((a, b) => b - a); // 倒序
           for (const idx of idxs) {
-            await deleteTerminologyEntry("local", idx, all[idx].term);
+            if (!(await deleteTerminologyEntry("local", idx, all[idx].term))) {
+              throw new Error(`删除术语失败：${all[idx].term}`);
+            }
             deletedTerms.push(all[idx].term);
           }
         } else {
           for (const t of targets) {
-            await deleteTerminologyEntry("zotero", -1, t.term);
+            if (!(await deleteTerminologyEntry("zotero", -1, t.term))) {
+              throw new Error(`删除术语失败：${t.term}`);
+            }
             deletedTerms.push(t.term);
           }
         }
-      } catch { /* ignore */ }
+      } catch (e) {
+        throw new Error(`清空术语失败：${String((e as any)?.message || e)}`);
+      }
       // 术语注释同步：勾选「加入术语库时同步添加到注释」时,同步删除每个
       // 被清空术语对应的注释(带术语 tag,容错不抛错)。
       try {
@@ -1520,16 +1567,20 @@ function confirmClear(
         : words;
     if (platform === "local") {
       // 本地 CSV 无条目概念，仅按 src 归属过滤后逐条删除（需按单词匹配行索引）
-      for (const w of targets) {
-        const rows = await getLocalWords();
-        const idx = rows.findIndex(
+      const rows = await getLocalWords();
+      const indexes = targets
+        .map((w) => rows.findIndex(
           (r) => r.word.toLowerCase() === w.word.toLowerCase() && r.src === w.src,
-        );
-        if (idx >= 0) await deleteLocalWordByIndex(idx);
+        ))
+        .filter((idx) => idx >= 0);
+      if (indexes.length && !(await deleteLocalWordsByIndexes(indexes))) {
+        throw new Error("本地生词批量删除失败");
       }
     } else {
       for (const w of targets) {
-        await deleteWordFromNote(getNoteTitle(), w.word);
+        if (!(await deleteWordFromNote(getNoteTitle(), w.word))) {
+          throw new Error(`删除生词失败：${w.word}`);
+        }
       }
     }
     // 同步清理背诵记忆（FSRS 状态一并删除，避免重新添加时恢复旧记忆）
@@ -1539,10 +1590,12 @@ function confirmClear(
         await forgetWord(w.word);
       }
     } catch { /* ignore */ }
-    // 同步删除注释：清空的每个单词若有匹配注释一并删除（容错不抛错）
+    // 同步删除注释：关闭同步开关时不再删除用户已有标注。
     try {
-      for (const w of targets) {
-        await deleteAnnotationsForWord(w.word);
+      if (getPref("enableAnnotationSync")) {
+        for (const w of targets) {
+          await deleteAnnotationsForWord(w.word);
+        }
       }
     } catch { /* ignore */ }
     // 刷新所有面板（主窗口 + PDF reader 侧），避免一侧不同步
@@ -1575,14 +1628,20 @@ async function batchDeleteSelected(
           .map(({ i }) => i)
           .sort((a, b) => b - a); // 倒序，避免索引错位
         for (const idx of idxs) {
-          await deleteTerminologyEntry("local", idx, all[idx].term);
+          if (!(await deleteTerminologyEntry("local", idx, all[idx].term))) {
+            throw new Error(`删除术语失败：${all[idx].term}`);
+          }
         }
       } else {
         for (const t of targets) {
-          await deleteTerminologyEntry("zotero", -1, t.word);
+          if (!(await deleteTerminologyEntry("zotero", -1, t.word))) {
+            throw new Error(`删除术语失败：${t.word}`);
+          }
         }
       }
-    } catch { /* ignore */ }
+    } catch (e) {
+      throw new Error(`批量删除术语失败：${String((e as any)?.message || e)}`);
+    }
     // 术语注释同步删除（容错不抛错）
     try {
       if (getPref("enableTerminologyAnnotationSync")) {
@@ -1594,16 +1653,20 @@ async function batchDeleteSelected(
     } catch { /* ignore */ }
   } else {
     if (platform === "local") {
-      for (const w of targets) {
-        const rows = await getLocalWords();
-        const idx = rows.findIndex(
+      const rows = await getLocalWords();
+      const indexes = targets
+        .map((w) => rows.findIndex(
           (r) => r.word.toLowerCase() === w.word.toLowerCase() && r.src === w.src,
-        );
-        if (idx >= 0) await deleteLocalWordByIndex(idx);
+        ))
+        .filter((idx) => idx >= 0);
+      if (indexes.length && !(await deleteLocalWordsByIndexes(indexes))) {
+        throw new Error("本地生词批量删除失败");
       }
     } else {
       for (const w of targets) {
-        await deleteWordFromNote(getNoteTitle(), w.word);
+        if (!(await deleteWordFromNote(getNoteTitle(), w.word))) {
+          throw new Error(`删除生词失败：${w.word}`);
+        }
       }
     }
     // 同步清理背诵记忆（FSRS 状态一并删除，避免重新添加时恢复旧记忆）
@@ -1613,10 +1676,12 @@ async function batchDeleteSelected(
         await forgetWord(w.word);
       }
     } catch { /* ignore */ }
-    // 同步删除对应注释（容错不抛错）
+    // 同步删除对应注释：关闭同步开关时保持 Zotero 标注不变。
     try {
-      for (const w of targets) {
-        await deleteAnnotationsForWord(w.word);
+      if (getPref("enableAnnotationSync")) {
+        for (const w of targets) {
+          await deleteAnnotationsForWord(w.word);
+        }
       }
     } catch { /* ignore */ }
   }
@@ -1629,7 +1694,7 @@ function showConfirm(
   body: HTMLElement,
   title: string,
   message: string,
-  onOk: () => void,
+  onOk: () => void | Promise<void>,
 ): void {
   // 同 openEditDialog：样式注入与元素创建用主窗口 document（mountOverlay
   // 的实际挂载点），否则面板样式表作用不到弹窗（无背景/暗色失效）。
@@ -1649,17 +1714,29 @@ function showConfirm(
 
   const btnRow = el(mdoc, "div", { class: "hte-term-btnrow" });
   const okBtn = el(mdoc, "button", { class: "hte-term-danger hte-term-btn" }, [getString("hte-panel-confirm-ok")]);
-  okBtn.addEventListener("click", () => {
-    overlay.remove();
-    onOk();
+  let saving = false;
+  okBtn.addEventListener("click", async () => {
+    if (saving) return;
+    saving = true;
+    okBtn.setAttribute("disabled", "true");
+    cancelBtn.setAttribute("disabled", "true");
+    try {
+      await onOk();
+      overlay.remove();
+    } catch (e: any) {
+      saving = false;
+      okBtn.removeAttribute("disabled");
+      cancelBtn.removeAttribute("disabled");
+      try { (mdoc.defaultView as any)?.alert?.(`操作失败：${e?.message || "请稍后重试"}`); } catch { /* ignore */ }
+    }
   });
   const cancelBtn = el(mdoc, "button", { class: "hte-term-cancel hte-term-btn" }, [getString("hte-panel-confirm-cancel")]);
-  cancelBtn.addEventListener("click", () => overlay.remove());
+  cancelBtn.addEventListener("click", () => { if (!saving) overlay.remove(); });
   btnRow.append(cancelBtn, okBtn);
   dlg.append(btnRow);
 
   overlay.addEventListener("click", (ev) => {
-    if (ev.target === overlay) overlay.remove();
+    if (ev.target === overlay && !saving) overlay.remove();
   });
   overlay.append(dlg);
   // 挂到主窗口 documentElement，覆盖整个窗口（含信息栏）

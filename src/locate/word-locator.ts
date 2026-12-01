@@ -25,6 +25,7 @@ import {
   fullAnchorRect,
   getClosestWord,
   getPageBundle,
+  hasCharAtPoint,
   normalizeWord,
   rectsDist,
   rectsForAnchors,
@@ -407,11 +408,24 @@ function toLocated(
   const startAnchor = seg?.startAnchor ?? word.startAnchor;
   const endAnchor = seg?.endAnchor ?? word.endAnchor;
   const rects = rectsForAnchors(bundle, startAnchor, endAnchor);
-  const chars = bundle.chars.filter(
-    (ch) =>
-      ch.offset >= bundle.anchors[startAnchor]?.charIndex &&
-      ch.offset <= bundle.anchors[endAnchor]?.charIndex,
-  );
+  const minOffset = bundle.anchors[startAnchor]?.charIndex;
+  const maxOffset = bundle.anchors[endAnchor]?.charIndex;
+  const chars: typeof bundle.chars = [];
+  if (minOffset !== undefined && maxOffset !== undefined) {
+    // chars 已按 offset 排序：二分定位起点，只遍历词内字符，避免每次全页 filter。
+    let lo = 0;
+    let hi = bundle.chars.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (bundle.chars[mid].offset < minOffset) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < bundle.chars.length; i++) {
+      const ch = bundle.chars[i];
+      if (ch.offset > maxOffset) break;
+      if (ch.offset >= minOffset) chars.push(ch);
+    }
+  }
   return {
     word: seg ? chars.map((c) => c.c).join("") : word.text,
     rects,
@@ -544,7 +558,7 @@ function wordsAroundRange(
     if (!curr) return null;
 
     let beforeText = text.slice(0, cs);
-    let el = (node as Text).parentElement;
+    const el = (node as Text).parentElement;
     let prev = el?.previousElementSibling;
     while (prev && beforeText.length < 200) {
       beforeText =
@@ -844,26 +858,7 @@ export function isInGap(
   px: number,
   py: number,
 ): boolean {
-  const chars = bundle.chars;
-  const ch = chars[0];
-  if (!ch) return true;
-  const defaultFontSize = ch.fontSize || (ch.rect ? ch.rect[3] - ch.rect[1] : 12);
-  const tol = Math.max(1, defaultFontSize) * 0.15;
-  for (const ch of chars) {
-    const r = ch.rect;
-    if (!r) continue;
-    const fontSize = Math.max(1, ch.fontSize || (r[3] - r[1]));
-    const chTol = Math.max(1, fontSize) * 0.15;
-    if (
-      px >= r[0] - chTol &&
-      px <= r[2] + chTol &&
-      py >= r[1] - chTol &&
-      py <= r[3] + chTol
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return !hasCharAtPoint(bundle, px, py);
 }
 
 /** 多个 PDF rect 的外包矩形（union）。 */

@@ -11,6 +11,7 @@
 
 import { getPref } from "../utils/prefs";
 import type { EudicWordEntry } from "./eudic";
+import { createRateLimiter } from "./rateLimit";
 
 const MAIMEMO_BASE = "https://open.maimemo.com";
 
@@ -42,16 +43,38 @@ interface MaimemoResponse<T = any> {
 }
 
 /** Shared rate-limit tracker across all MaimemoClient instances. */
-let _requestTimestamps: number[] = [];
+const waitForRateLimit = createRateLimiter(RATE_LIMITS);
 
 /** Content cache to avoid extra GET before each addWord. */
-const _notepadCache = new Map<string, {
-  content: string;
-  status: string;
-  title: string;
-  brief: string;
-  tags: string[];
-}>();
+const _notepadCache = new Map<
+  string,
+  {
+    content: string;
+    status: string;
+    title: string;
+    brief: string;
+    tags: string[];
+  }
+>();
+
+const _notepadMutationQueues = new Map<string, Promise<void>>();
+function enqueueNotepadMutation<T>(
+  notepadId: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = _notepadMutationQueues.get(notepadId) || Promise.resolve();
+  const result = previous.then(operation, operation);
+  const tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  _notepadMutationQueues.set(notepadId, tail);
+  void tail.finally(() => {
+    if (_notepadMutationQueues.get(notepadId) === tail)
+      _notepadMutationQueues.delete(notepadId);
+  });
+  return result;
+}
 
 export class MaimemoClient {
   private token: string;
@@ -66,27 +89,7 @@ export class MaimemoClient {
 
   /** Wait if any rate limit window would be exceeded. */
   private async _rateLimitWait(): Promise<void> {
-    const now = Date.now();
-    for (const { windowMs, max } of RATE_LIMITS) {
-      const cutoff = now - windowMs;
-      // Prune old timestamps
-      _requestTimestamps = _requestTimestamps.filter((t) => t > cutoff);
-      const count = _requestTimestamps.length;
-      if (count >= max) {
-        // Find when the oldest request in this window expires
-        const sorted = [..._requestTimestamps].sort((a, b) => a - b);
-        const waitMs = sorted[0] + windowMs - now + 100; // +100ms buffer
-        // Only wait if wait is reasonable (<5 min)
-        if (waitMs > 0 && waitMs < 300_000) {
-          await new Promise((r) => setTimeout(r, waitMs));
-          return this._rateLimitWait(); // Re-check after waiting
-        }
-        if (waitMs >= 300_000) {
-          throw new Error("Rate limit exhausted: too many requests");
-        }
-      }
-    }
-    _requestTimestamps.push(Date.now());
+    return waitForRateLimit();
   }
 
   private getHeaders(): Record<string, string> {
@@ -112,6 +115,7 @@ export class MaimemoClient {
       method,
       headers: this.getHeaders(),
       successCodes: false,
+      timeout: 15000,
     };
     if (body) {
       options.body = JSON.stringify(body);
@@ -120,9 +124,9 @@ export class MaimemoClient {
     try {
       resp = await Zotero.HTTP.request(method as any, url, options);
     } catch (e: any) {
-      const err = new Error(
-        `Network error: ${e?.message || e}`,
-      ) as Error & { status?: number };
+      const err = new Error(`Network error: ${e?.message || e}`) as Error & {
+        status?: number;
+      };
       err.status = 0;
       throw err;
     }
@@ -134,8 +138,12 @@ export class MaimemoClient {
       resp.responseText ??
       (typeof resp.response === "string" ? resp.response : "");
     try {
-      Zotero.debug(`[hover-translate-eudic/maimemo] ${method} ${path} status=${status} bodyLen=${txt.length}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/maimemo] ${method} ${path} status=${status} bodyLen=${txt.length}`,
+      );
+    } catch {
+      /* ignore */
+    }
     let data: any;
     try {
       data = txt ? JSON.parse(txt) : {};
@@ -169,10 +177,14 @@ export class MaimemoClient {
       try {
         Zotero.getMainWindow().alert(
           "墨墨 Token 已过期，请到 https://open.maimemo.com/open/api/v1/tokens/openapi 重新获取。\n\n" +
-          "Maimemo token has expired. Please renew it from the above URL."
+            "Maimemo token has expired. Please renew it from the above URL.",
         );
-      } catch { /* ignore */ }
-      setTimeout(() => { _tokenExpiredAlerted = false; }, 60000);
+      } catch {
+        /* ignore */
+      }
+      setTimeout(() => {
+        _tokenExpiredAlerted = false;
+      }, 60000);
     }
     const err = new Error(msg) as Error & { status?: number };
     err.status = status;
@@ -194,8 +206,7 @@ export class MaimemoClient {
         undefined,
         { limit: String(limit), offset: String(offset) },
       );
-      const notepads: any[] =
-        data?.data?.notepads || data?.notepads || [];
+      const notepads: any[] = data?.data?.notepads || data?.notepads || [];
       all.push(...notepads);
       if (notepads.length < limit) break;
       offset += limit;
@@ -237,22 +248,24 @@ export class MaimemoClient {
     _currentName: string,
     newName: string,
   ): Promise<void> {
-    // First fetch the notepad to get all fields
-    const resp = await this.request(
-      "GET",
-      `/open/api/v1/notepads/${notepadId}`,
-    );
-    const notepad = resp?.data?.notepad || resp?.notepad || {};
-    await this.request("POST", `/open/api/v1/notepads/${notepadId}`, {
-      notepad: {
-        status: notepad.status || "PUBLISHED",
-        content: notepad.content || "//",
-        title: newName,
-        brief: notepad.brief || "",
-        tags: notepad.tags || [],
-      },
+    return enqueueNotepadMutation(notepadId, async () => {
+      // First fetch the notepad to get all fields
+      const resp = await this.request(
+        "GET",
+        `/open/api/v1/notepads/${notepadId}`,
+      );
+      const notepad = resp?.data?.notepad || resp?.notepad || {};
+      await this.request("POST", `/open/api/v1/notepads/${notepadId}`, {
+        notepad: {
+          status: notepad.status || "PUBLISHED",
+          content: notepad.content || "//",
+          title: newName,
+          brief: notepad.brief || "",
+          tags: notepad.tags || [],
+        },
+      });
+      _notepadCache.delete(notepadId);
     });
-    _notepadCache.delete(notepadId);
   }
 
   /**
@@ -260,8 +273,10 @@ export class MaimemoClient {
    * DELETE /open/api/v1/notepads/{id}
    */
   async deleteCategory(notepadId: string, _name: string): Promise<void> {
-    await this.request("DELETE", `/open/api/v1/notepads/${notepadId}`);
-    _notepadCache.delete(notepadId);
+    return enqueueNotepadMutation(notepadId, async () => {
+      await this.request("DELETE", `/open/api/v1/notepads/${notepadId}`);
+      _notepadCache.delete(notepadId);
+    });
   }
 
   /**
@@ -271,50 +286,55 @@ export class MaimemoClient {
     word: string,
     notepadId?: string,
   ): Promise<{ success: boolean; message: string }> {
-    try {
-      if (!notepadId) {
-        throw new Error("No notepad selected");
+    if (!notepadId) return { success: false, message: "No notepad selected" };
+    return enqueueNotepadMutation(notepadId, async () => {
+      try {
+        // Use cache if available, otherwise fetch from API
+        let cached = _notepadCache.get(notepadId);
+        if (!cached) {
+          const resp = await this.request(
+            "GET",
+            `/open/api/v1/notepads/${notepadId}`,
+          );
+          const n = resp?.data?.notepad || resp?.notepad || {};
+          cached = {
+            content: n.content || "//",
+            status: n.status || "PUBLISHED",
+            title: n.title || "",
+            brief: n.brief || "",
+            tags: n.tags || [],
+          };
+          _notepadCache.set(notepadId, cached);
+        }
+        // Parse existing words
+        const existingWords = cached.content
+          .split("\n")
+          .map((line: string) => line.trim())
+          .filter((line: string) => line !== "" && line !== "//");
+        if (
+          existingWords.some(
+            (w: string) => w.toLowerCase() === word.toLowerCase(),
+          )
+        ) {
+          return { success: true, message: "Word already exists" };
+        }
+        // 先构造新内容，POST 成功后再提交到缓存；失败时缓存保持可重试状态。
+        const newContent = cached.content + "\n" + word;
+        await this.request("POST", `/open/api/v1/notepads/${notepadId}`, {
+          notepad: {
+            status: cached.status,
+            content: newContent,
+            title: cached.title,
+            brief: cached.brief,
+            tags: cached.tags,
+          },
+        });
+        cached.content = newContent;
+        return { success: true, message: "ok" };
+      } catch (e: any) {
+        return { success: false, message: e?.message || "failed" };
       }
-      // Use cache if available, otherwise fetch from API
-      let cached = _notepadCache.get(notepadId);
-      if (!cached) {
-        const resp = await this.request(
-          "GET",
-          `/open/api/v1/notepads/${notepadId}`,
-        );
-        const n = resp?.data?.notepad || resp?.notepad || {};
-        cached = {
-          content: n.content || "//",
-          status: n.status || "PUBLISHED",
-          title: n.title || "",
-          brief: n.brief || "",
-          tags: n.tags || [],
-        };
-        _notepadCache.set(notepadId, cached);
-      }
-      // Parse existing words
-      const existingWords = cached.content
-        .split("\n")
-        .map((line: string) => line.trim())
-        .filter((line: string) => line !== "" && line !== "//");
-      if (existingWords.includes(word)) {
-        return { success: true, message: "Word already exists" };
-      }
-      // Append and update
-      cached.content = cached.content + "\n" + word;
-      await this.request("POST", `/open/api/v1/notepads/${notepadId}`, {
-        notepad: {
-          status: cached.status,
-          content: cached.content,
-          title: cached.title,
-          brief: cached.brief,
-          tags: cached.tags,
-        },
-      });
-      return { success: true, message: "ok" };
-    } catch (e: any) {
-      return { success: false, message: e?.message || "failed" };
-    }
+    });
   }
 
   /**
@@ -325,25 +345,37 @@ export class MaimemoClient {
    * words the user hasn't created custom interpretations for).
    */
   async getWords(notepadId: string): Promise<EudicWordEntry[]> {
-    const resp = await this.request(
-      "GET",
-      `/open/api/v1/notepads/${notepadId}`,
-    );
-    const notepad = resp?.data?.notepad || resp?.notepad || {};
-    const content: string = notepad.content || "";
-    const words = content
-      .split("\n")
-      .map((line: string) => line.trim())
-      .filter((line: string) => line !== "" && line !== "//");
+    return enqueueNotepadMutation(notepadId, async () => {
+      const resp = await this.request(
+        "GET",
+        `/open/api/v1/notepads/${notepadId}`,
+      );
+      const notepad = resp?.data?.notepad || resp?.notepad || {};
+      const content: string = notepad.content || "";
+      // 面板每次刷新都拿到了服务端最新内容，同步更新追加写所用的缓存，
+      // 避免用户在墨墨端编辑后，下一次插件加词用旧快照覆盖远端修改。
+      const cached = _notepadCache.get(notepadId);
+      _notepadCache.set(notepadId, {
+        content,
+        status: notepad.status || cached?.status || "PUBLISHED",
+        title: notepad.title || cached?.title || "",
+        brief: notepad.brief || cached?.brief || "",
+        tags: notepad.tags || cached?.tags || [],
+      });
+      const words = content
+        .split("\n")
+        .map((line: string) => line.trim())
+        .filter((line: string) => line !== "" && line !== "//");
 
-    return words.map((w: string) => ({
-      word: w,
-      phon: "",
-      exp: "",
-      context_line: "",
-      add_time: "",
-      star: 0,
-    }));
+      return words.map((w: string) => ({
+        word: w,
+        phon: "",
+        exp: "",
+        context_line: "",
+        add_time: "",
+        star: 0,
+      }));
+    });
   }
 }
 

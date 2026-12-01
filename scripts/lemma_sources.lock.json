@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "generated_at": "2026-11-29T09:03:49.045001+00:00",
+  "sources": {
+    "specialist": {
+      "release": "2026",
+      "url": "https://data.lhncbc.nlm.nih.gov/public/lsg/lexicon/2026/release/LEX_DOC/MISC/inflVars.data",
+      "license": "SPECIALIST NLP Tools Terms and Conditions",
+      "path": "scripts/.lemma_sources/specialist-2026/inflVars.data",
+      "bytes": 129010584,
+      "sha256": "5cc5edc9c56be70fd5e46ea54a6e5f7bb9be56226c8989caa4fc647d46ef11ba"
+    },
+    "ecdict": {
+      "release": "master (hash-locked)",
+      "url": "https://raw.githubusercontent.com/skywind3000/ECDICT/master/stardict.csv",
+      "license": "MIT",
+      "path": "scripts/.lemma_sources/ecdict/stardict.csv",
+      "bytes": 66009548,
+      "sha256": "d1ecbdf9ee2b920afb6f430ca6b6bb9f559588cf0dff86e04bd255f9390843cc"
+    },
+    "wordnet": {
+      "release": "3.0",
+      "url": "https://wordnetcode.princeton.edu/3.0/WordNet-3.0.tar.gz",
+      "license": "WordNet 3.0 license",
+      "path": "scripts/.lemma_sources/wordnet-3.0/WordNet-3.0.tar.gz",
+      "bytes": 11537239,
+      "sha256": "640db279c949a88f61f851dd54ebbb22d003f8b90b85267042ef85a3781d3a52"
+    }
+  }
+}

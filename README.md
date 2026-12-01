@@ -4,7 +4,7 @@
 
 [![Zotero](https://img.shields.io/badge/Zotero-7%20%7C%208%20%7C%209-blue)](https://www.zotero.org/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.7-orange)](https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases)
+[![Version](https://img.shields.io/badge/version-0.3.12-orange)](https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 
 <img width="731" height="331" alt="微信图片_20260801191142_62_119_看图王" src="https://github.com/user-attachments/assets/61c1bbaa-706a-4d03-93a6-9e964e6eaed1" />
@@ -59,6 +59,8 @@ npm start
 ```
 
 构建产物位于 `.scaffold/build/`，其中的 `zotero-hover-translate-eudic.xpi` 即为可安装的插件包。
+
+离线词形还原词库的构建、验证和年度更新方法见 [LEMMA_DICTIONARY.md](./LEMMA_DICTIONARY.md)。
 
 ---
 
@@ -227,17 +229,17 @@ npm start
 
 面板功能：
 - **顶部工具栏**：`生词/术语` 内容切换、`当前/全部` 视图切换、`译` 隐藏释义、`音标图标`隐藏音标、`播放图标`隐藏发音按钮、`序` 排序、`A+` 放大字体 / `A-` 缩小字体（9–24px）、勾选框图标进入**批量操作**。
-- **批量操作**：点击工具栏勾选框图标开启，顶部工具栏下方出现操作条（`全选/取消全选`、`取消`、`删除`），卡片右上角出现勾选框（点击卡片任意位置即可勾选）；
 - **内容切换**：按钮显示「生词」= 生词本卡片，「术语」= 术语库卡片；
 - **视图切换**：`当前`（默认）仅显示所选条目的生词 / 术语；`全部` 显示全部（该模式下按钮高亮）；切换状态跨重启记忆。
 - **排序**：`序` 按钮随模式**三态显示**——倒序「倒」（默认，最新添加在前）/ 顺序「正」（收录先后）/ 字母序 A-Z 图标。
+- **批量操作**：点击工具栏勾选框图标开启，顶部工具栏下方出现操作条（`全选/取消全选`、`取消`、`删除`），卡片右上角出现勾选框（点击卡片任意位置即可勾选）；
 - **单词卡片**：第一行为单词（点击可**跳转原文对应位置**并高亮）+ 音标 + **发音播放按钮**（点击朗读单词，语言跟随「单词语言」设置；隐藏音标后播放按钮自动跟在单词后面），第二行为字典释义；非批量模式下卡片右侧有 `✎` 编辑与 `✕` 删除按钮。
 - **术语卡片**：第一行为术语 + 缩写（选填），第二行为释义；编辑 / 删除同步写入术语库（本地 CSV 或「术语库」笔记）。
 - **同步编辑 / 删除**：面板中编辑 / 删除（含批量删除）会同步写入本地 CSV 或 Zotero 笔记；若「加入生词本时同步添加到注释」已开启且该单词有匹配注释，注释中的单词与翻译也会**同步更新 / 删除**（词形还原感知匹配，`gaps` ↔ `gap` 也能识别）。
 
 #### 背诵弹窗复习设置
 
-开启侧边栏生词本面板后，生词本工具栏提供「背单词」入口，打开**背诵弹窗**（FSRS 间隔重复调度，评分分「认识 / 模糊 / 忘记」三档）。相关设置如下：
+开启侧边栏生词本面板后，生词本工具栏提供「背」入口，打开**背诵弹窗**（FSRS 间隔重复调度，评分分「认识 / 模糊 / 忘记」三档）。相关设置如下：
 
 **单词自动发音**：总开关。勾选后出现子选项：
 - **显示释义前自动发音**：正面显示单词时自动朗读
@@ -351,53 +353,81 @@ https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases/download/re
 
 ```
 zotero-hover-translate-eudic/
-├── src/                      # TypeScript 源码
-│   ├── index.ts              # 插件入口
-│   ├── hooks.ts              # Zotero 生命周期钩子
-│   ├── addon.ts              # 插件主类
+├── src/                              # TypeScript 源码
+│   ├── index.ts                      # 插件入口
+│   ├── hooks.ts                      # 启动、注册、通知与卸载生命周期
+│   ├── addon.ts                      # 插件主类及共享运行时状态
 │   ├── modules/
-│   │   ├── hoverTranslate.ts   # 悬停 / 单击取词 + 翻译弹窗核心逻辑
-│   │   ├── eudic.ts            # 欧路 OpenAPI 客户端（生词本同步）
-│   │   ├── shanbay.ts          # 扇贝单词 API 客户端 v0.2.7
-│   │   ├── shanbayDecode.ts    # 扇贝导出 Trie 解码器 v0.2.7
-│   │   ├── server.ts           # HTTP 端点（HTE Bridge 通信）v0.2.7
-│   │   ├── lemmatize.ts        # 英文词形还原（变形词→原型）v0.1.6
-│   │   ├── localWordbook.ts    # 本地 CSV 生词本存储 v0.2.2
-│   │   ├── maimemo.ts          # 墨墨背单词 OpenAPI 客户端 v0.1.5
-│   │   ├── eudicExport.ts      # 生词本导出（CSV/TSV/TXT/JSON）
-│   │   ├── annotationSync.ts   # 注释同步模块（加词→PDF 注释）v0.2.8
-│   │   ├── hideNoteIcon.ts     # 隐藏便签图标（ID 跟踪 + canvas/DOM 双路径 patch）v0.2.8
-│   │   ├── preferenceScript.ts # 设置面板交互逻辑
-│   │   ├── selectionButton.ts  # 选区翻译按钮
-│   │   ├── wordbookPanel.ts    # PDF 右侧生词本面板（Item Pane）v0.3.2
-│   │   ├── pronunciation.ts    # 发音模块（TTS 兜底链 / 发音快捷键 / 播放反馈）v0.3.4
-│   │   └── util.ts             # 单词提取/验证工具
-│   ├── locate/                # 取词高亮定位模块（v0.3.5 重构：单流数据 + 句内消歧）
-│   │   ├── pdf-access.ts        # PDF 数据接入（XPC 桥接 / 官方 getPageData）
-│   │   ├── page-bundle.ts       # 页面单流数据模型（wordBreakAfter 词表 / getClosestWord）
-│   │   ├── sentence-splitter.ts # 句子切分（缩写 / 属名 / acronym 例外）
-│   │   ├── sentence-locator.ts  # 句子定位（段落级分割 + 缓存）
-│   │   ├── word-locator.ts      # 单词定位（句内三重消歧 / 复合词分段 / 渲染辅助）
-│   │   └── types.ts             # 共享类型定义
-│   └── utils/                # 工具函数（prefs 等）
-├── addon/                    # 插件静态资源
+│   │   ├── hoverTranslate.ts         # 悬停/单击取词、弹窗、高亮与统一加词服务
+│   │   ├── selectionButton.ts        # 划词翻译按钮、自动加词与术语入口
+│   │   ├── popupRequestState.ts      # 弹窗请求锁与待处理请求状态
+│   │   ├── addWordShortcut.ts        # Reader 级加词快捷键注册与清理
+│   │   ├── pronunciation.ts          # 发音调度、快捷键、音频代次与资源释放
+│   │   ├── preferenceScript.ts       # 设置页、平台切换、分类管理与导出交互
+│   │   ├── wordbookPanel.ts          # 右侧生词本面板及搜索、编辑和批量操作
+│   │   ├── wordbookStorage.ts        # 词本存储能力接口
+│   │   ├── recite.ts                 # 复习会话、队列和 FSRS 子集调度
+│   │   ├── reciteDialog.ts           # 背诵 UI、例句译文、拼写与自动发音
+│   │   ├── reciteMemory.ts           # 记忆数据持久化与串行事务
+│   │   ├── localWordbook.ts          # 本地 CSV 生词本读写、缓存与批量操作
+│   │   ├── zoteroNote.ts             # Zotero 笔记生词本及原文跳转
+│   │   ├── terminology.ts            # 术语库读写与导入导出
+│   │   ├── termDialogStyle.ts        # 术语编辑弹窗样式
+│   │   ├── lemmatize.ts              # 离线词形还原及本地词库查询
+│   │   ├── eudic.ts                  # 欧路 OpenAPI 客户端
+│   │   ├── maimemo.ts                # 墨墨 OpenAPI 客户端与 notepad 串行队列
+│   │   ├── shanbay.ts                # 扇贝 API 客户端
+│   │   ├── shanbayDecode.ts          # 扇贝导出 Trie 解码器
+│   │   ├── rateLimit.ts              # 多级滑动窗口限流器
+│   │   ├── eudicExport.ts            # 词本导出（CSV/TSV/TXT/JSON）
+│   │   ├── annotationSync.ts         # PDF 注释创建、删除与失败重试
+│   │   ├── hideNoteIcon.ts           # 便签图标隐藏与历史注释补录
+│   │   ├── server.ts                 # HTE Bridge 本地 HTTP 通信
+│   │   └── util.ts                   # 单词提取、校验及通用辅助函数
+│   ├── locate/                       # PDF 文本、句子与单词定位
+│   │   ├── pdf-access.ts             # PDF 页面数据接入
+│   │   ├── page-bundle.ts            # 页面单流模型、空间索引与最近词查找
+│   │   ├── sentence-splitter.ts      # 句子切分与缩写、属名、缩略词例外
+│   │   ├── sentence-locator.ts       # 段落/句子定位与结果缓存
+│   │   ├── word-locator.ts           # 单词定位、句内消歧与高亮渲染辅助
+│   │   └── types.ts                  # 定位模块共享类型
+│   └── utils/                        # 偏好、窗口、本地化、等待及工具包封装
+├── addon/                            # 随插件分发的静态资源
 │   ├── content/
-│   │   ├── preferences.xhtml         # 设置面板
-│   │   ├── edit-wordbook-dialog.xhtml # 编辑词本弹窗（v0.1.4）
+│   │   ├── preferences.xhtml         # 设置页
+│   │   ├── edit-wordbook-dialog.xhtml # 分类管理对话框
 │   │   └── icons/                    # 插件图标
-│   ├── locale/               # 多语言（zh-CN / en-US）
-│   ├── bootstrap.js          # 插件引导脚本
-│   ├── manifest.json         # 插件清单
-│   └── prefs.js              # 偏好设置默认值
-├── scripts/                  # 辅助脚本
-│   ├── gen_icons.py          # 图标生成脚本
-│   └── lemmatize.py          # 词形还原数据预处理
-├── typings/                  # TypeScript 类型声明
-├── .scaffold/build/          # 构建产物（已被 .gitignore 忽略）
-├── zotero-plugin.config.ts   # 插件构建配置
-├── package.json
+│   ├── locale/                       # 中文与英文界面文案
+│   ├── bootstrap.js                  # 插件引导脚本
+│   ├── manifest.json                 # 插件清单
+│   └── prefs.js                      # 偏好默认值
+├── scripts/
+│   ├── build_lemma_dict.py           # SPECIALIST 词形数据构建
+│   ├── update_lemma_sources.py       # 锁定词形来源并准备构建输入
+│   ├── lemma_policy.py               # 词形归并与兼容策略
+│   ├── validate_lemma_dict.py        # 正式词库结构验证
+│   ├── crosscheck_ecdict.py          # ECDICT 独立来源交叉检查
+│   ├── lemma_probe.mjs               # 词形行为基线探测
+│   ├── dict_extract_test.js          # 词典释义与简译提取回归
+│   ├── runtime_regression_test.mjs   # 运行时与存储行为回归
+│   ├── deep_regression_test.mjs      # 并发、事务、状态机与空间索引深层回归
+│   ├── dict_e2e_haici.js             # 海词接口端到端探测
+│   ├── dict_e2e_collins.js           # 柯林斯接口端到端探测
+│   ├── lemmatize.py                  # 旧版词形预处理工具
+│   └── gen_icons.py                  # 图标生成
+├── reports/lemma/                    # 词形来源差异、候选及校验报告
+├── licenses/                         # 第三方许可证与数据使用条款
+├── typings/                          # TypeScript 类型声明
+├── .scaffold/build/                  # 构建产物（由 .gitignore 忽略）
+├── zotero-plugin.config.ts           # 插件构建配置
+├── package.json / package-lock.json  # 构建脚本与依赖锁定
+├── update.json                       # Zotero 自动更新清单
+├── LEMMA_DICTIONARY.md               # 词形数据来源、边界与重建说明
+├── THIRD_PARTY_LICENSES.md           # 第三方代码、数据和许可证说明
 └── README.md
 ```
+
+> `lemma_dict.json` 与 `lemma_known.json` 在构建时写入安装包；运行时无需 Python、外部词典数据库或网络即可完成词形查询。`npm test` 当前为占位命令，回归测试请直接运行 `scripts/` 中对应的 Node.js 脚本。
 
 ---
 
@@ -409,16 +439,20 @@ zotero-hover-translate-eudic/
 
 ## 🙏 感谢
 
-本项目基于以下仓库或 API 实现：
+本项目使用或参考了以下开源项目、数据与 API：
 
-- [windingwind/zotero-plugin-template](https://github.com/windingwind/zotero-plugin-template) — Zotero 插件模板（AGPL-3.0-or-later）
-- [windingwind/zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) — PDF 翻译引擎复用（AGPL-3.0-or-later）
-- [Zzq-02/zotero-vocab-builder](https://github.com/Zzq-02/zotero-vocab-builder) — Zotero 笔记生词本参考实现（AGPL-3.0-or-later）
-- [bulletproof-system/zotero-maimemo-sync](https://github.com/bulletproof-system/zotero-maimemo-sync) — 墨墨背单词同步参考（AGPL-3.0-or-later）
-- [honwhy/shanbay-ext](https://github.com/honwhy/shanbay-ext) — 扇贝单词助手 V3，扇贝 API 参考实现（MIT；Trie 解码算法已移植至本插件）
-- [chen7447/word-translator-zotero](https://github.com/chen7447/word-translator-zotero) — PDF 右侧生词本面板参考实现（MIT；ItemPane 面板机制已移植至本插件）
-- [xuhan-rgb/zotero-ai-sidebar](https://github.com/xuhan-rgb/zotero-ai-sidebar) — 句子/段落定位参考实现（文本归一化、句子切分与段落检测代码移植自该仓库）
-- [墨墨开放 API](https://open.maimemo.com/) — 墨墨背单词云词本接口
-- [欧路 OpenAPI 获取授权](https://my.eudic.net/OpenAPI/Authorization) — 欧路词典 OpenAPI 授权获取
+- [windingwind/zotero-plugin-template](https://github.com/windingwind/zotero-plugin-template) — Zotero 插件模板与构建基础（AGPL-3.0-or-later）。
+- [windingwind/zotero-pdf-translate](https://github.com/windingwind/zotero-pdf-translate) — PDF 翻译引擎、词典任务及例句兜底翻译复用（AGPL-3.0-or-later）。
+- [Zzq-02/zotero-vocab-builder](https://github.com/Zzq-02/zotero-vocab-builder) — Zotero 笔记生词本参考实现（AGPL-3.0-or-later）。
+- [bulletproof-system/zotero-maimemo-sync](https://github.com/bulletproof-system/zotero-maimemo-sync) — 墨墨背单词同步参考（AGPL-3.0-or-later）。
+- [honwhy/shanbay-ext](https://github.com/honwhy/shanbay-ext) — 扇贝 API 与导出解码参考（MIT；Trie 解码算法已移植）。
+- [chen7447/word-translator-zotero](https://github.com/chen7447/word-translator-zotero) — 右侧生词本面板参考实现（MIT；ItemPane 面板机制已移植）。
+- [xuhan-rgb/zotero-ai-sidebar](https://github.com/xuhan-rgb/zotero-ai-sidebar) — PDF 文本归一化、句子切分与段落定位参考及部分代码移植（AGPL-3.0-or-later）。
+- [SPECIALIST NLP Tools / SPECIALIST Lexicon](https://lhncbc.nlm.nih.gov/LSG/Projects/lexicon/current/web/index.html) — 插件内置英文词形库的主要来源；原文件不直接打包。
+- [Stanza](https://github.com/stanfordnlp/stanza) — SPECIALIST 类别映射与数据过滤方法参考（Apache-2.0）；不打包 Stanza 运行时或神经模型。
+- [ECDICT](https://github.com/skywind3000/ECDICT) — 构建期词频辅助和独立交叉校验（MIT）；原始 CSV 不打包。
+- [WordNet](https://wordnet.princeton.edu/) 与 [wordfreq](https://github.com/rspeer/wordfreq) — 分别用于构建期 Morphy 交叉验证和候选排序；数据库与数据包不直接打包。
+- [墨墨开放 API](https://open.maimemo.com/) 与 [欧路 OpenAPI](https://my.eudic.net/OpenAPI/Authorization) — 云词本与开放平台接口。
+- 扇贝单词、必应词典、有道词典及其他由 Translate for Zotero 提供的在线服务 — 实际可用性、配额与内容遵循各服务条款。
 
-> 各参考项目的完整版权与许可证声明见 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。
+> 各参考项目的代码使用范围、版权声明与完整许可证见 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)，随包条款见 [licenses/](./licenses/)。词形数据的来源、筛选与校验边界见 [LEMMA_DICTIONARY.md](./LEMMA_DICTIONARY.md)。

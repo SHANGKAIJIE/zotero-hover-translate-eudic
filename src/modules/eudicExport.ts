@@ -23,8 +23,8 @@ const EXPORT_FILENAME = "eudic-wordbook";
 function stripHtml(val: unknown): string {
   if (val == null) return "";
   return String(val)
-    .replace(/<[^>]+>/g, "")   // remove tags
-    .replace(/&nbsp;/g, " ")   // decode common entities
+    .replace(/<[^>]+>/g, "") // remove tags
+    .replace(/&nbsp;/g, " ") // decode common entities
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -34,21 +34,21 @@ function stripHtml(val: unknown): string {
 }
 
 /**
- * Ensure an nsIFile can be written to.  If the file exists and is locked
- * (e.g. opened by Excel), append a timestamp suffix to avoid the conflict.
+ * Write without proactively deleting the previous export. If an existing file
+ * is locked, keep it untouched and retry with a timestamped sibling filename.
  */
-function ensureWritable(file: any): void {
-  if (!file.exists()) return;
+async function writeExportContent(file: any, content: string): Promise<void> {
   try {
-    file.remove(false);
-  } catch {
-    // File is locked — generate a unique name
+    await Zotero.File.putContentsAsync(file, content, "UTF-8");
+    return;
+  } catch (error) {
+    if (!file.exists()) throw error;
     const leaf = file.leafName;
     const dot = leaf.lastIndexOf(".");
     const base = dot > 0 ? leaf.slice(0, dot) : leaf;
     const ext = dot > 0 ? leaf.slice(dot) : "";
-    const now = Date.now();
-    file.leafName = `${base}-${now}${ext}`;
+    file.leafName = `${base}-${Date.now()}${ext}`;
+    await Zotero.File.putContentsAsync(file, content, "UTF-8");
   }
 }
 
@@ -57,7 +57,13 @@ function ensureWritable(file: any): void {
  * The original entry is not mutated.
  */
 function cleanEntry(w: EudicWordEntry): {
-  word: string; phon: string; exp: string; abbr: string; context: string; add_time: string; star: number | undefined;
+  word: string;
+  phon: string;
+  exp: string;
+  abbr: string;
+  context: string;
+  add_time: string;
+  star: number | undefined;
 } {
   return {
     word: stripHtml(w.word),
@@ -77,7 +83,12 @@ function cleanEntry(w: EudicWordEntry): {
 /** Escape a CSV/TSV field: wrap in quotes if it contains delimiter, quote, or newline. */
 function esc(val: unknown, delim: string): string {
   const s = val == null ? "" : String(val);
-  if (s.includes(delim) || s.includes('"') || s.includes("\n") || s.includes("\r")) {
+  if (
+    s.includes(delim) ||
+    s.includes('"') ||
+    s.includes("\n") ||
+    s.includes("\r")
+  ) {
     return '"' + s.replace(/"/g, '""') + '"';
   }
   return s;
@@ -91,8 +102,20 @@ function toCsv(words: EudicWordEntry[], compact?: boolean): string {
   for (const w of words) {
     const c = cleanEntry(w);
     const cols = compact
-      ? [esc(c.word, ","), esc(c.phon, ","), esc(c.exp, ","), esc(c.add_time, ",")]
-      : [esc(c.word, ","), esc(c.phon, ","), esc(c.exp, ","), esc(c.context, ","), esc(c.add_time, ","), esc(c.star ?? "", ",")];
+      ? [
+          esc(c.word, ","),
+          esc(c.phon, ","),
+          esc(c.exp, ","),
+          esc(c.add_time, ","),
+        ]
+      : [
+          esc(c.word, ","),
+          esc(c.phon, ","),
+          esc(c.exp, ","),
+          esc(c.context, ","),
+          esc(c.add_time, ","),
+          esc(c.star ?? "", ","),
+        ];
     rows.push(cols.join(","));
   }
   return rows.join("\n");
@@ -106,8 +129,20 @@ function toTsv(words: EudicWordEntry[], compact?: boolean): string {
   for (const w of words) {
     const c = cleanEntry(w);
     const cols = compact
-      ? [esc(c.word, "\t"), esc(c.phon, "\t"), esc(c.exp, "\t"), esc(c.add_time, "\t")]
-      : [esc(c.word, "\t"), esc(c.phon, "\t"), esc(c.exp, "\t"), esc(c.context, "\t"), esc(c.add_time, "\t"), esc(c.star ?? "", "\t")];
+      ? [
+          esc(c.word, "\t"),
+          esc(c.phon, "\t"),
+          esc(c.exp, "\t"),
+          esc(c.add_time, "\t"),
+        ]
+      : [
+          esc(c.word, "\t"),
+          esc(c.phon, "\t"),
+          esc(c.exp, "\t"),
+          esc(c.context, "\t"),
+          esc(c.add_time, "\t"),
+          esc(c.star ?? "", "\t"),
+        ];
     rows.push(cols.join("\t"));
   }
   return rows.join("\n");
@@ -148,11 +183,7 @@ function toTermCsv(words: EudicWordEntry[]): string {
   const rows = [header.join(",")];
   for (const w of words) {
     const c = cleanEntry(w);
-    const cols = [
-      esc(c.word, ","),
-      esc(c.abbr, ","),
-      esc(c.exp, ","),
-    ];
+    const cols = [esc(c.word, ","), esc(c.abbr, ","), esc(c.exp, ",")];
     rows.push(cols.join(","));
   }
   return rows.join("\n");
@@ -164,11 +195,7 @@ function toTermTsv(words: EudicWordEntry[]): string {
   const rows = [header.join("\t")];
   for (const w of words) {
     const c = cleanEntry(w);
-    const cols = [
-      esc(c.word, "\t"),
-      esc(c.abbr, "\t"),
-      esc(c.exp, "\t"),
-    ];
+    const cols = [esc(c.word, "\t"), esc(c.abbr, "\t"), esc(c.exp, "\t")];
     rows.push(cols.join("\t"));
   }
   return rows.join("\n");
@@ -211,12 +238,19 @@ const FORMAT_META: Record<
   { ext: string; label: string; mime: string }
 > = {
   csv: { ext: "csv", label: "CSV (Comma Separated)", mime: "text/csv" },
-  tsv: { ext: "tsv", label: "TSV (Tab Separated)", mime: "text/tab-separated-values" },
+  tsv: {
+    ext: "tsv",
+    label: "TSV (Tab Separated)",
+    mime: "text/tab-separated-values",
+  },
   txt: { ext: "txt", label: "Plain Text", mime: "text/plain" },
   json: { ext: "json", label: "JSON", mime: "application/json" },
 };
 
-const CONVERTERS: Record<ExportFormat, (w: EudicWordEntry[], compact?: boolean) => string> = {
+const CONVERTERS: Record<
+  ExportFormat,
+  (w: EudicWordEntry[], compact?: boolean) => string
+> = {
   csv: toCsv,
   tsv: toTsv,
   txt: toTxt,
@@ -224,7 +258,10 @@ const CONVERTERS: Record<ExportFormat, (w: EudicWordEntry[], compact?: boolean) 
 };
 
 /** 术语库专用转换器：abbr 与 exp 分列/分字段（不拼进同一格）。 */
-const TERM_CONVERTERS: Record<ExportFormat, (w: EudicWordEntry[], compact?: boolean) => string> = {
+const TERM_CONVERTERS: Record<
+  ExportFormat,
+  (w: EudicWordEntry[], compact?: boolean) => string
+> = {
   csv: toTermCsv,
   tsv: toTermTsv,
   txt: toTermTxt,
@@ -232,7 +269,11 @@ const TERM_CONVERTERS: Record<ExportFormat, (w: EudicWordEntry[], compact?: bool
 };
 
 /** Words-only converter: only the word field, no empty phon/exp/etc. */
-function wordsOnlyConverter(format: ExportFormat, words: EudicWordEntry[], note?: string): string {
+function wordsOnlyConverter(
+  format: ExportFormat,
+  words: EudicWordEntry[],
+  note?: string,
+): string {
   const simpleWords = words.map((w) => ({ word: w.word }));
   switch (format) {
     case "csv":
@@ -256,12 +297,16 @@ function toTsvSimple(rows: { word: string }[]): string {
 }
 
 function toJsonSimple(rows: { word: string }[], note?: string): string {
-  return JSON.stringify({
-    export_time: new Date().toISOString(),
-    total: rows.length,
-    note: note || "墨墨背单词 — 仅支持导出单词列表",
-    words: rows,
-  }, null, 2);
+  return JSON.stringify(
+    {
+      export_time: new Date().toISOString(),
+      total: rows.length,
+      note: note || "墨墨背单词 — 仅支持导出单词列表",
+      words: rows,
+    },
+    null,
+    2,
+  );
 }
 
 /**
@@ -294,7 +339,9 @@ export async function exportWordbook(
   try {
     words = await client.getWords(categoryId);
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/export] getWords error: ${e?.message}`);
+    Zotero.debug(
+      `[hover-translate-eudic/export] getWords error: ${e?.message}`,
+    );
     throw new Error(`获取生词本失败：${e?.message || "网络错误"}`);
   }
 
@@ -312,24 +359,27 @@ export async function exportWordbook(
     outFile = opts.outFile;
   } else {
     // Fallback: Zotero profile temp directory
-    const dirSvc = (Components as any).classes["@mozilla.org/file/directory_service;1"]
-      .getService((Components as any).interfaces.nsIProperties);
-    const profileDir = dirSvc.get("ProfD", (Components as any).interfaces.nsIFile);
+    const dirSvc = (Components as any).classes[
+      "@mozilla.org/file/directory_service;1"
+    ].getService((Components as any).interfaces.nsIProperties);
+    const profileDir = dirSvc.get(
+      "ProfD",
+      (Components as any).interfaces.nsIFile,
+    );
     const exportDir = profileDir.clone();
     exportDir.append("zotero-export");
     if (!exportDir.exists()) {
-      exportDir.create((Components as any).interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+      exportDir.create(
+        (Components as any).interfaces.nsIFile.DIRECTORY_TYPE,
+        0o755,
+      );
     }
     outFile = exportDir.clone();
     outFile.append(`${opts?.baseName || EXPORT_FILENAME}.${meta.ext}`);
   }
 
-  // 4. Ensure the target file is writable (may be locked by Excel etc.).
-  ensureWritable(outFile);
-
-  // 5. Write file with UTF-8 BOM for Excel compatibility.
-  const bom = "\uFEFF";
-  await Zotero.File.putContentsAsync(outFile, bom + content, "UTF-8");
+  // Write directly; only a failed write to an existing file triggers a new name.
+  await writeExportContent(outFile, "\uFEFF" + content);
 
   // 6. Auto-reveal in file manager (if opted in).
   if (opts?.autoReveal) {
@@ -340,7 +390,9 @@ export async function exportWordbook(
       try {
         const parentDir = outFile.parent;
         if (parentDir) (parentDir as any).launch();
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -381,7 +433,9 @@ export async function exportWordEntries(
     content = wordsOnlyConverter(format, words, opts?.note);
   } else {
     // 术语库导出走专用转换器：abbr/exp 分列；生词本保持原有格式。
-    const converter = opts?.terminology ? TERM_CONVERTERS[format] : CONVERTERS[format];
+    const converter = opts?.terminology
+      ? TERM_CONVERTERS[format]
+      : CONVERTERS[format];
     content = converter(words, opts?.compact);
   }
 
@@ -389,22 +443,26 @@ export async function exportWordEntries(
   if (opts?.outFile) {
     outFile = opts.outFile;
   } else {
-    const dirSvc = (Components as any).classes["@mozilla.org/file/directory_service;1"]
-      .getService((Components as any).interfaces.nsIProperties);
-    const profileDir = dirSvc.get("ProfD", (Components as any).interfaces.nsIFile);
+    const dirSvc = (Components as any).classes[
+      "@mozilla.org/file/directory_service;1"
+    ].getService((Components as any).interfaces.nsIProperties);
+    const profileDir = dirSvc.get(
+      "ProfD",
+      (Components as any).interfaces.nsIFile,
+    );
     const exportDir = profileDir.clone();
     exportDir.append("zotero-export");
     if (!exportDir.exists()) {
-      exportDir.create((Components as any).interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+      exportDir.create(
+        (Components as any).interfaces.nsIFile.DIRECTORY_TYPE,
+        0o755,
+      );
     }
     outFile = exportDir.clone();
     outFile.append(`${opts?.baseName || EXPORT_FILENAME}.${meta.ext}`);
   }
 
-  ensureWritable(outFile);
-
-  const bom = "\uFEFF";
-  await Zotero.File.putContentsAsync(outFile, bom + content, "UTF-8");
+  await writeExportContent(outFile, "\uFEFF" + content);
 
   if (opts?.autoReveal) {
     try {
@@ -413,7 +471,9 @@ export async function exportWordEntries(
       try {
         const parentDir = outFile.parent;
         if (parentDir) (parentDir as any).launch();
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
   }
 

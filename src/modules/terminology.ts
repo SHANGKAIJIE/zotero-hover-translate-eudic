@@ -30,14 +30,53 @@ const TERM_MARKER = "hte-terminology";
 const DEFAULT_TITLE = "术语库";
 const MAX_TRIES = 3;
 
+// 本地 CSV 和 Zotero 笔记分别串行执行读改写，防止连续添加/编辑互相覆盖。
+let localMutationQueue: Promise<void> = Promise.resolve();
+let noteMutationQueue: Promise<void> = Promise.resolve();
+
+function enqueueLocalMutation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = localMutationQueue.then(operation, operation);
+  localMutationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function enqueueNoteMutation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = noteMutationQueue.then(operation, operation);
+  noteMutationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
 /* ------------------------------------------------------------------ */
 /*  缩写建议                                                           */
 /* ------------------------------------------------------------------ */
 
 /** 常见虚词（缩写提取时跳过）。 */
 const SKIP_WORDS = new Set([
-  "the", "of", "and", "or", "a", "an", "to", "in", "on", "at",
-  "for", "with", "by", "from", "as", "is", "are", "was", "were",
+  "the",
+  "of",
+  "and",
+  "or",
+  "a",
+  "an",
+  "to",
+  "in",
+  "on",
+  "at",
+  "for",
+  "with",
+  "by",
+  "from",
+  "as",
+  "is",
+  "are",
+  "was",
+  "were",
 ]);
 
 /**
@@ -64,14 +103,21 @@ export function suggestAbbr(term: string): string {
 
 /** Resolve the nsIFile for the local terminology CSV. */
 function getTermFile(): any {
-  const savePath = (getPref("terminologyLocalSavePath") as string || "").trim();
+  const savePath = (
+    (getPref("terminologyLocalSavePath") as string) || ""
+  ).trim();
   if (savePath) {
     const nsIFile = (Components as any).interfaces.nsIFile;
-    const file = (Components as any).classes["@mozilla.org/file/local;1"]
-      .createInstance(nsIFile);
+    const file = (Components as any).classes[
+      "@mozilla.org/file/local;1"
+    ].createInstance(nsIFile);
     try {
       file.initWithPath(savePath);
-      if (file.isDirectory() || savePath.endsWith("\\") || savePath.endsWith("/")) {
+      if (
+        file.isDirectory() ||
+        savePath.endsWith("\\") ||
+        savePath.endsWith("/")
+      ) {
         file.append(DEFAULT_FILENAME);
       }
       return file;
@@ -79,9 +125,13 @@ function getTermFile(): any {
       // Invalid path → fall through to default
     }
   }
-  const dirSvc = (Components as any).classes["@mozilla.org/file/directory_service;1"]
-    .getService((Components as any).interfaces.nsIProperties);
-  const profileDir = dirSvc.get("ProfD", (Components as any).interfaces.nsIFile);
+  const dirSvc = (Components as any).classes[
+    "@mozilla.org/file/directory_service;1"
+  ].getService((Components as any).interfaces.nsIProperties);
+  const profileDir = dirSvc.get(
+    "ProfD",
+    (Components as any).interfaces.nsIFile,
+  );
   profileDir.append(DEFAULT_FILENAME);
   return profileDir;
 }
@@ -91,13 +141,14 @@ async function readContent(file: any): Promise<string> {
   const stripBom = (s: string) => String(s || "").replace(/^\uFEFF/, "");
   if (!file.exists()) return "";
   try {
-    return stripBom(String(await Zotero.File.getContentsAsync(file) || ""));
+    return stripBom(String((await Zotero.File.getContentsAsync(file)) || ""));
   } catch {
     try {
-      const istream = (Components as any).classes["@mozilla.org/network/file-input-stream;1"]
-        .createInstance((Components as any).interfaces.nsIFileInputStream);
+      const istream = (Components as any).classes[
+        "@mozilla.org/network/file-input-stream;1"
+      ].createInstance((Components as any).interfaces.nsIFileInputStream);
       istream.init(file, 0x01, 0o444, 0);
-      const content = Zotero.File.getContents(istream) as string || "";
+      const content = (Zotero.File.getContents(istream) as string) || "";
       istream.close();
       return stripBom(content);
     } catch {
@@ -109,7 +160,12 @@ async function readContent(file: any): Promise<string> {
 /** Escape a single CSV field. */
 function esc(val: unknown): string {
   const s = val == null ? "" : String(val);
-  if (s.includes(",") || s.includes('"') || s.includes("\n") || s.includes("\r")) {
+  if (
+    s.includes(",") ||
+    s.includes('"') ||
+    s.includes("\n") ||
+    s.includes("\r")
+  ) {
     return '"' + s.replace(/"/g, '""') + '"';
   }
   return s;
@@ -124,15 +180,40 @@ function splitCsvLine(line: string): string[] {
     const ch = line[i];
     if (inQ) {
       if (ch === '"') {
-        if (line[i + 1] === '"') { cur += '"'; i++; }
-        else inQ = false;
+        if (line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else inQ = false;
       } else cur += ch;
     } else if (ch === '"') inQ = true;
-    else if (ch === ",") { out.push(cur); cur = ""; }
-    else cur += ch;
+    else if (ch === ",") {
+      out.push(cur);
+      cur = "";
+    } else cur += ch;
   }
   out.push(cur);
   return out;
+}
+
+/** Split logical CSV records without breaking quoted multiline fields. */
+function splitCsvRecords(content: string): string[] {
+  const records: string[] = [];
+  let current = "";
+  let inQ = false;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '"') {
+      current += ch;
+      if (inQ && content[i + 1] === '"') current += content[++i];
+      else inQ = !inQ;
+    } else if ((ch === "\n" || ch === "\r") && !inQ) {
+      if (ch === "\r" && content[i + 1] === "\n") i++;
+      records.push(current);
+      current = "";
+    } else current += ch;
+  }
+  if (current) records.push(current);
+  return records;
 }
 
 /** First field (term) of a CSV line. */
@@ -149,7 +230,9 @@ function extractTermFromLine(line: string): string {
  */
 function isHeaderLine(line: string): boolean {
   const t = line.trim().replace(/^\uFEFF/, "");
-  return t.startsWith(CSV_HEADER_LEGACY_PREFIX) || t.startsWith("word,abbr,exp");
+  return (
+    t.startsWith(CSV_HEADER_LEGACY_PREFIX) || t.startsWith("word,abbr,exp")
+  );
 }
 
 /**
@@ -161,7 +244,7 @@ function isHeaderLine(line: string): boolean {
  */
 function normalizeTermContent(content: string): string {
   if (!content) return "\uFEFF" + CSV_HEADER + "\n";
-  const lines = content.split("\n");
+  const lines = splitCsvRecords(content);
   const firstLine = (lines[0] || "").replace(/^\uFEFF/, "").trim();
   if (firstLine && isHeaderLine(firstLine) && firstLine !== CSV_HEADER) {
     // 旧表头/导出表头 → 替换为标准表头（数据行原样保留）
@@ -183,57 +266,71 @@ export async function addTerm(params: {
   tries?: number;
   src?: string;
 }): Promise<boolean> {
-  try {
-    const file = getTermFile();
-    let content = await readContent(file);
-    if (content) {
-      for (const line of content.split("\n")) {
-        if (isHeaderLine(line)) continue; // 跳过表头行，避免 "term" 等被误判已存在
-        const t = extractTermFromLine(line).toLowerCase();
-        if (t && t === params.term.toLowerCase()) return true; // already exists
+  return enqueueLocalMutation(async () => {
+    try {
+      const file = getTermFile();
+      let content = await readContent(file);
+      if (content) {
+        for (const line of splitCsvRecords(content)) {
+          if (isHeaderLine(line)) continue; // 跳过表头行，避免 "term" 等被误判已存在
+          const t = extractTermFromLine(line).toLowerCase();
+          if (t && t === params.term.toLowerCase()) return true; // already exists
+        }
       }
+      const add_time = new Date().toISOString().replace("T", " ").slice(0, 19);
+      const status = params.status === "failed" ? "failed" : "";
+      const tries =
+        params.status === "failed" ? Math.max(1, Number(params.tries) || 1) : 0;
+      const row = [
+        esc(params.term),
+        esc(params.abbr || ""),
+        esc(params.exp || ""),
+        esc(add_time),
+        esc(status),
+        tries ? String(tries) : "",
+        esc(params.src || ""),
+      ].join(",");
+      // 写入前规范化：新文件补 BOM+表头；存量文件若表头缺失/为旧版/导出格式，
+      // 一律升级为标准表头（否则 getTerms 会因识别不到表头而跳过全部数据行，
+      // 导致面板不显示术语、后续追加的 7 列行与 3 列导出残留混存）。
+      content = normalizeTermContent(content);
+      if (!content.endsWith("\n")) content += "\n";
+      content += row + "\n";
+      await Zotero.File.putContentsAsync(file, content, "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] addTerm error: ${e?.message || e}`,
+      );
+      return false;
     }
-    const add_time = new Date().toISOString().replace("T", " ").slice(0, 19);
-    const status = params.status === "failed" ? "failed" : "";
-    const tries = params.status === "failed"
-      ? Math.max(1, Number(params.tries) || 1)
-      : 0;
-    const row = [
-      esc(params.term),
-      esc(params.abbr || ""),
-      esc(params.exp || ""),
-      esc(add_time),
-      esc(status),
-      tries ? String(tries) : "",
-      esc(params.src || ""),
-    ].join(",");
-    // 写入前规范化：新文件补 BOM+表头；存量文件若表头缺失/为旧版/导出格式，
-    // 一律升级为标准表头（否则 getTerms 会因识别不到表头而跳过全部数据行，
-    // 导致面板不显示术语、后续追加的 7 列行与 3 列导出残留混存）。
-    content = normalizeTermContent(content);
-    if (!content.endsWith("\n")) content += "\n";
-    content += row + "\n";
-    await Zotero.File.putContentsAsync(file, content, "UTF-8");
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] addTerm error: ${e?.message || e}`);
-    return false;
-  }
+  });
 }
 
 /** Read all terms from the local terminology CSV. */
 export async function getTerms(): Promise<
-  { term: string; abbr: string; exp: string; add_time: string; status: string; tries: number; src: string }[]
+  {
+    term: string;
+    abbr: string;
+    exp: string;
+    add_time: string;
+    status: string;
+    tries: number;
+    src: string;
+  }[]
 > {
   const file = getTermFile();
   const content = await readContent(file);
   if (!content) return [];
   const out: any[] = [];
   let headerSeen = false;
-  for (const line of content.split("\n")) {
+  for (const line of splitCsvRecords(content)) {
     const t = line.trim();
     if (!t) continue;
-    if (!headerSeen && isHeaderLine(t)) { headerSeen = true; continue; }
+    if (!headerSeen && isHeaderLine(t)) {
+      headerSeen = true;
+      continue;
+    }
     // 若文件完全无表头（历史遗留 / 手动创建），不整表跳过——把首行当数据解析，
     // 保证面板仍能显示存量术语（修复“添加术语后术语卡片不显示”）。
     const cols = splitCsvLine(t);
@@ -255,56 +352,73 @@ export async function updateTermByIndex(
   index: number,
   patch: { term?: string; abbr?: string; exp?: string; src?: string },
 ): Promise<boolean> {
-  try {
-    const rows = await getTerms();
-    if (index < 0 || index >= rows.length) return false;
-    const merged = { ...rows[index], ...patch };
-    // 重建整表
-    const lines = rows.map((r, i) =>
-      i === index
-        ? [
-            esc(merged.term), esc(merged.abbr), esc(merged.exp),
-            esc(r.add_time), esc(r.status),
-            r.tries ? String(r.tries) : "",
-            esc(merged.src || ""),
-          ].join(",")
-        : [
-            esc(r.term), esc(r.abbr), esc(r.exp),
-            esc(r.add_time), esc(r.status),
-            r.tries ? String(r.tries) : "",
-            esc(r.src || ""),
-          ].join(","),
-    );
-    const content = "\uFEFF" + CSV_HEADER + "\n" + lines.join("\n") + "\n";
-    await Zotero.File.putContentsAsync(getTermFile(), content, "UTF-8");
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] updateTermByIndex error: ${e?.message || e}`);
-    return false;
-  }
+  return enqueueLocalMutation(async () => {
+    try {
+      const rows = await getTerms();
+      if (index < 0 || index >= rows.length) return false;
+      const merged = { ...rows[index], ...patch };
+      // 重建整表
+      const lines = rows.map((r, i) =>
+        i === index
+          ? [
+              esc(merged.term),
+              esc(merged.abbr),
+              esc(merged.exp),
+              esc(r.add_time),
+              esc(r.status),
+              r.tries ? String(r.tries) : "",
+              esc(merged.src || ""),
+            ].join(",")
+          : [
+              esc(r.term),
+              esc(r.abbr),
+              esc(r.exp),
+              esc(r.add_time),
+              esc(r.status),
+              r.tries ? String(r.tries) : "",
+              esc(r.src || ""),
+            ].join(","),
+      );
+      const content = "\uFEFF" + CSV_HEADER + "\n" + lines.join("\n") + "\n";
+      await Zotero.File.putContentsAsync(getTermFile(), content, "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] updateTermByIndex error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /** Delete a term by its full-list index. */
 export async function deleteTermByIndex(index: number): Promise<boolean> {
-  try {
-    const rows = await getTerms();
-    if (index < 0 || index >= rows.length) return false;
-    rows.splice(index, 1);
-    const lines = rows.map((r) =>
-      [
-        esc(r.term), esc(r.abbr), esc(r.exp),
-        esc(r.add_time), esc(r.status),
-        r.tries ? String(r.tries) : "",
-        esc(r.src || ""),
-      ].join(","),
-    );
-    const content = "\uFEFF" + CSV_HEADER + "\n" + lines.join("\n") + "\n";
-    await Zotero.File.putContentsAsync(getTermFile(), content, "UTF-8");
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] deleteTermByIndex error: ${e?.message || e}`);
-    return false;
-  }
+  return enqueueLocalMutation(async () => {
+    try {
+      const rows = await getTerms();
+      if (index < 0 || index >= rows.length) return false;
+      rows.splice(index, 1);
+      const lines = rows.map((r) =>
+        [
+          esc(r.term),
+          esc(r.abbr),
+          esc(r.exp),
+          esc(r.add_time),
+          esc(r.status),
+          r.tries ? String(r.tries) : "",
+          esc(r.src || ""),
+        ].join(","),
+      );
+      const content = "\uFEFF" + CSV_HEADER + "\n" + lines.join("\n") + "\n";
+      await Zotero.File.putContentsAsync(getTermFile(), content, "UTF-8");
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] deleteTermByIndex error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -331,9 +445,13 @@ async function findTermNote(): Promise<any | null> {
       try {
         const note = Zotero.Items.get(id);
         if (note && note.isNote()) return note;
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return null;
 }
 
@@ -343,7 +461,7 @@ function userLibID(): number {
 }
 
 /** Find the terminology note; create with `title` if missing. */
-export async function ensureTermNote(title?: string): Promise<any | null> {
+async function ensureTermNoteUnlocked(title?: string): Promise<any | null> {
   const t = (title || "").trim() || DEFAULT_TITLE;
   const existing = await findTermNote();
   if (existing) return existing;
@@ -355,9 +473,16 @@ export async function ensureTermNote(title?: string): Promise<any | null> {
     await note.saveTx({ notifierData: {} });
     return note;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] create note error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/term] create note error: ${e?.message || e}`,
+    );
     return null;
   }
+}
+
+/** 查找/创建也进入笔记队列，避免首次连续添加时创建两个同标签笔记。 */
+export async function ensureTermNote(title?: string): Promise<any | null> {
+  return enqueueNoteMutation(() => ensureTermNoteUnlocked(title));
 }
 
 function formatDateLabel(date: Date): string {
@@ -381,7 +506,8 @@ export function renderTermEntryHTML(w: {
   const abbr = (w.abbr || "").trim();
   const exp = (w.exp || "").trim();
   const src = (w.src || "").trim();
-  const status = w.status === "completed" || w.status === "failed" ? w.status : "";
+  const status =
+    w.status === "completed" || w.status === "failed" ? w.status : "";
   const tries = Number.isInteger(w.tries) ? String(w.tries) : "";
 
   const attrs = [
@@ -390,7 +516,9 @@ export function renderTermEntryHTML(w: {
     src ? `data-hte-src="${escapeHtml(src)}"` : "",
     status ? `data-hte-status="${status}"` : "",
     tries ? `data-hte-tries="${tries}"` : "",
-  ].filter(Boolean).join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   const icon = status === "failed" ? "❌ " : "";
   const link = src
@@ -446,7 +574,12 @@ function renderTermNoteHTML(
  *   - status/tries: data 属性
  */
 export function parseTermNoteHTML(html: string): {
-  term: string; abbr: string; exp: string; src: string; status: string; tries: number;
+  term: string;
+  abbr: string;
+  exp: string;
+  src: string;
+  status: string;
+  tries: number;
 }[] {
   const out: any[] = [];
   if (!html) return out;
@@ -465,12 +598,21 @@ export function parseTermNoteHTML(html: string): {
     let exp = "";
     for (const line of noteVisibleLines(raw)) {
       const am = line.match(/^缩写[：:]\s*(.*)$/);
-      if (am) { if (!abbr) abbr = am[1].trim(); continue; }
+      if (am) {
+        if (!abbr) abbr = am[1].trim();
+        continue;
+      }
       const em = line.match(/^释义[：:]\s*(.*)$/);
-      if (em) { exp = em[1].trim(); continue; }
+      if (em) {
+        exp = em[1].trim();
+        continue;
+      }
     }
-    const src = readNoteAttr(raw, "data-hte-src") ||
-      noteDecodeHtmlDeep(raw.match(/href="(zotero:\/\/open-pdf[^"]+)"/i)?.[1] || "");
+    const src =
+      readNoteAttr(raw, "data-hte-src") ||
+      noteDecodeHtmlDeep(
+        raw.match(/href="(zotero:\/\/open-pdf[^"]+)"/i)?.[1] || "",
+      );
     let status = readNoteAttr(raw, "data-hte-status");
     if (!status) {
       // 可见符号回退：Zotero 剥离属性后 ❌/✅ 前缀仍保留
@@ -478,7 +620,8 @@ export function parseTermNoteHTML(html: string): {
       if (firstLine.startsWith("\u274c")) status = "failed";
       else if (firstLine.startsWith("\u2705")) status = "completed";
     }
-    const tries = Number.parseInt(readNoteAttr(raw, "data-hte-tries") || "0", 10) || 0;
+    const tries =
+      Number.parseInt(readNoteAttr(raw, "data-hte-tries") || "0", 10) || 0;
 
     const key = term.toLowerCase();
     if (seen.has(key)) continue;
@@ -498,62 +641,99 @@ export async function addTermToNote(params: {
   status?: string;
   tries?: number;
 }): Promise<boolean> {
-  try {
-    const note = await ensureTermNote(params.title);
-    if (!note) return false;
-    await note.reload();
-    const entries = parseTermNoteHTML(note.getNote() || "");
-    if (entries.some((e) => e.term.toLowerCase() === params.term.toLowerCase())) {
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureTermNoteUnlocked(params.title);
+      if (!note) return false;
+      await note.reload();
+      const entries = parseTermNoteHTML(note.getNote() || "");
+      if (
+        entries.some((e) => e.term.toLowerCase() === params.term.toLowerCase())
+      ) {
+        return true;
+      }
+      entries.push({
+        term: params.term,
+        abbr: params.abbr || "",
+        exp: params.exp || "",
+        src: params.src || "",
+        status: params.status === "failed" ? "failed" : "completed",
+        tries:
+          params.status === "failed"
+            ? Math.max(1, Number(params.tries) || 1)
+            : 0,
+      });
+      note.setNote(
+        renderTermNoteHTML(
+          (getPref("terminologyNoteTitle") as string) || "术语库",
+          entries,
+        ),
+      );
+      await note.saveTx({ notifierData: {} });
       return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] addTermToNote error: ${e?.message || e}`,
+      );
+      return false;
     }
-    entries.push({
-      term: params.term,
-      abbr: params.abbr || "",
-      exp: params.exp || "",
-      src: params.src || "",
-      status: params.status === "failed" ? "failed" : "completed",
-      tries: params.status === "failed" ? Math.max(1, Number(params.tries) || 1) : 0,
-    });
-    note.setNote(renderTermNoteHTML(getPref("terminologyNoteTitle") as string || "术语库", entries));
-    await note.saveTx({ notifierData: {} });
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] addTermToNote error: ${e?.message || e}`);
-    return false;
-  }
+  });
 }
 
 /** Read all terms from the terminology note. */
 export async function getTermsFromNote(title?: string): Promise<
-  { term: string; abbr: string; exp: string; src: string; status: string; tries: number }[]
+  {
+    term: string;
+    abbr: string;
+    exp: string;
+    src: string;
+    status: string;
+    tries: number;
+  }[]
 > {
-  const note = await ensureTermNote(title);
-  if (!note) return [];
-  try {
-    await note.reload();
-    return parseTermNoteHTML(note.getNote() || "");
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] getTermsFromNote error: ${e?.message || e}`);
-    return [];
-  }
+  return enqueueNoteMutation(async () => {
+    const note = await ensureTermNoteUnlocked(title);
+    if (!note) return [];
+    try {
+      await note.reload();
+      return parseTermNoteHTML(note.getNote() || "");
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] getTermsFromNote error: ${e?.message || e}`,
+      );
+      return [];
+    }
+  });
 }
 
 /** Delete a term from the terminology note. */
-export async function deleteTermFromNote(title: string, term: string): Promise<boolean> {
-  try {
-    const note = await ensureTermNote(title);
-    if (!note) return false;
-    await note.reload();
-    const entries = parseTermNoteHTML(note.getNote() || "").filter(
-      (e) => e.term.toLowerCase() !== term.toLowerCase(),
-    );
-    note.setNote(renderTermNoteHTML(getPref("terminologyNoteTitle") as string || "术语库", entries));
-    await note.saveTx({ notifierData: {} });
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] deleteTermFromNote error: ${e?.message || e}`);
-    return false;
-  }
+export async function deleteTermFromNote(
+  title: string,
+  term: string,
+): Promise<boolean> {
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureTermNoteUnlocked(title);
+      if (!note) return false;
+      await note.reload();
+      const entries = parseTermNoteHTML(note.getNote() || "").filter(
+        (e) => e.term.toLowerCase() !== term.toLowerCase(),
+      );
+      note.setNote(
+        renderTermNoteHTML(
+          (getPref("terminologyNoteTitle") as string) || "术语库",
+          entries,
+        ),
+      );
+      await note.saveTx({ notifierData: {} });
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] deleteTermFromNote error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /** Update a term in the terminology note. */
@@ -562,27 +742,36 @@ export async function updateTermInNote(
   term: string,
   patch: { term?: string; abbr?: string; exp?: string },
 ): Promise<boolean> {
-  try {
-    const note = await ensureTermNote(title);
-    if (!note) return false;
-    await note.reload();
-    const entries = parseTermNoteHTML(note.getNote() || "").map((e) =>
-      e.term.toLowerCase() === term.toLowerCase()
-        ? {
-            ...e,
-            term: patch.term || e.term,
-            abbr: patch.abbr !== undefined ? patch.abbr : e.abbr,
-            exp: patch.exp !== undefined ? patch.exp : e.exp,
-          }
-        : e,
-    );
-    note.setNote(renderTermNoteHTML(getPref("terminologyNoteTitle") as string || "术语库", entries));
-    await note.saveTx({ notifierData: {} });
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] updateTermInNote error: ${e?.message || e}`);
-    return false;
-  }
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureTermNoteUnlocked(title);
+      if (!note) return false;
+      await note.reload();
+      const entries = parseTermNoteHTML(note.getNote() || "").map((e) =>
+        e.term.toLowerCase() === term.toLowerCase()
+          ? {
+              ...e,
+              term: patch.term || e.term,
+              abbr: patch.abbr !== undefined ? patch.abbr : e.abbr,
+              exp: patch.exp !== undefined ? patch.exp : e.exp,
+            }
+          : e,
+      );
+      note.setNote(
+        renderTermNoteHTML(
+          (getPref("terminologyNoteTitle") as string) || "术语库",
+          entries,
+        ),
+      );
+      await note.saveTx({ notifierData: {} });
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/term] updateTermInNote error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /** Open the terminology note for editing. */
@@ -598,14 +787,20 @@ export async function openTerminologyNote(): Promise<boolean> {
           (win as any).ZoteroPane.openNoteWindow(noteID);
           return true;
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     try {
       (Zotero.Notes as any).open(noteID, null, { openInWindow: true });
       return true;
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/term] openTerminologyNote error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/term] openTerminologyNote error: ${e?.message || e}`,
+    );
   }
   return false;
 }
@@ -641,7 +836,14 @@ export async function addTermToTerminology(params: {
 /** 统一读取术语（按平台分发）。 */
 export async function getTerminologyTerms(): Promise<{
   platform: "local" | "zotero";
-  terms: { term: string; abbr: string; exp: string; src: string; status: string; tries: number }[];
+  terms: {
+    term: string;
+    abbr: string;
+    exp: string;
+    src: string;
+    status: string;
+    tries: number;
+  }[];
 }> {
   const platform = terminologyPlatform();
   if (platform === "local") {
@@ -649,11 +851,18 @@ export async function getTerminologyTerms(): Promise<{
     return {
       platform,
       terms: rows.map((r) => ({
-        term: r.term, abbr: r.abbr, exp: r.exp, src: r.src, status: r.status, tries: r.tries,
+        term: r.term,
+        abbr: r.abbr,
+        exp: r.exp,
+        src: r.src,
+        status: r.status,
+        tries: r.tries,
       })),
     };
   }
-  const rows = await getTermsFromNote(getPref("terminologyNoteTitle") as string);
+  const rows = await getTermsFromNote(
+    getPref("terminologyNoteTitle") as string,
+  );
   return { platform, terms: rows };
 }
 
@@ -675,7 +884,11 @@ export async function updateTerminologyEntry(
   patch: { term?: string; abbr?: string; exp?: string },
 ): Promise<boolean> {
   if (platform === "local") return updateTermByIndex(idx, patch);
-  return updateTermInNote(getPref("terminologyNoteTitle") as string, term, patch);
+  return updateTermInNote(
+    getPref("terminologyNoteTitle") as string,
+    term,
+    patch,
+  );
 }
 
 /** 构建术语的原文跳转链接（复用 zoteroNote.buildSourceLink）。 */

@@ -60,6 +60,17 @@ export function buildTtsFallbackUrls(word: string, lang?: string): string[] {
  * 只有一个 <audio> 在播。
  */
 let sharedAudio: any = null;
+/** 播放代次：被替换/停止后，旧 play() Promise 不得再启动状态回调。 */
+let playGeneration = 0;
+/** 当前播放链创建的 Object URL，结束、替换和停止时统一释放。 */
+const activeBlobUrls = new Set<string>();
+
+function releaseActiveBlobUrls(): void {
+  for (const url of activeBlobUrls) {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  }
+  activeBlobUrls.clear();
+}
 
 /** 获取/重建单例 audio 元素（原 playAudio 内三级创建逻辑上移）。 */
 function ensureSharedAudio(win?: Window): any {
@@ -115,6 +126,26 @@ let lastPlayKey = "";
 /** 当前播放中状态回调（单例：新播放取代旧播放时旧回调先置 false）。 */
 let playingStateCb: ((playing: boolean) => void) | null = null;
 
+/** 停止当前 HTML Audio，并让所有尚未完成的播放回调失效。 */
+export function stopAudio(): void {
+  playGeneration += 1;
+  const audio = sharedAudio;
+  const cb = playingStateCb;
+  playingStateCb = null;
+  sharedAudio = null;
+  if (audio) {
+    try {
+      audio.onerror = null;
+      audio.onabort = null;
+      audio.onended = null;
+      audio.pause?.();
+      audio.parentNode?.removeChild?.(audio);
+    } catch { /* ignore */ }
+  }
+  releaseActiveBlobUrls();
+  firePlaying(cb, false);
+}
+
 /**
  * 统一的播放状态通知入口（方案 1，对齐 +按钮模式）：播放成功立即亮均衡器、
  * 跳过闪烁，一个状态一个图标，颜色全程平稳。false=立即恢复图标。
@@ -132,6 +163,8 @@ export function playAudio(
   onPlaying?: (playing: boolean) => void,
   /** 播放速率（0.5-2.0，默认 1.0；背诵弹窗按 reciteSpeakRate 传入） */
   rate?: number,
+  /** 仅所有来源均失败时调用；正常结束或被用户替换不算失败。 */
+  onFailure?: () => void,
 ): void {
   const list = (Array.isArray(urls) ? urls : [urls]).filter((u) => !!u);
   if (list.length === 0) return;
@@ -142,8 +175,14 @@ export function playAudio(
   lastPlayKey = list[0];
   lastPlayAt = now;
 
+  const generation = ++playGeneration;
+  releaseActiveBlobUrls();
+  for (const url of list) {
+    if (url.startsWith("blob:")) activeBlobUrls.add(url);
+  }
+
   let idx = 0;
-  let audio = ensureSharedAudio(win);
+  const audio = ensureSharedAudio(win);
   let settled = false;
   // 播放中状态回调管理：新播放取代旧播放时先把旧的置 false（单例化语义）
   if (playingStateCb && playingStateCb !== onPlaying) {
@@ -156,11 +195,13 @@ export function playAudio(
   let currentUrl = "";
 
   const tryNext = (reason?: string) => {
-    if (settled) return;
+    if (settled || generation !== playGeneration) return;
     if (idx >= list.length) {
       settled = true;
       firePlaying(playingStateCb, false);
       playingStateCb = null;
+      try { onFailure?.(); } catch { /* ignore */ }
+      releaseActiveBlobUrls();
       try {
         (globalThis as any).Zotero?.debug?.(
           `[hover-translate-eudic] playAudio: all ${list.length} source(s) failed` +
@@ -173,6 +214,10 @@ export function playAudio(
     if (!audio) {
       // 元素创建失败（ensureSharedAudio 已尝试三级回退）
       settled = true;
+      firePlaying(playingStateCb, false);
+      playingStateCb = null;
+      try { onFailure?.(); } catch { /* ignore */ }
+      releaseActiveBlobUrls();
       try {
         (globalThis as any).Zotero?.debug?.(
           "[hover-translate-eudic] playAudio: cannot create <audio> element",
@@ -181,7 +226,7 @@ export function playAudio(
       return;
     }
     const onFail = (reason: string) => {
-      if (settled) return;
+      if (settled || generation !== playGeneration) return;
       if (currentUrl !== url) return; // 该失败已不属于当前 URL（已切换/已换 src）
       tryNext(reason);
     };
@@ -198,14 +243,19 @@ export function playAudio(
       const p: any = audio.play();
       if (p && typeof p.catch === "function") {
         p.then(() => {
-          if (currentUrl === url) {
+          if (
+            generation === playGeneration &&
+            sharedAudio === audio &&
+            currentUrl === url
+          ) {
             settled = true; // 播放已开始
-            // 播放中状态：延迟300ms亮均衡器（先让闪烁反馈走完，见 firePlaying）
             firePlaying(onPlaying, true);
             try {
               audio.onended = () => {
+                if (generation !== playGeneration || sharedAudio !== audio) return;
                 firePlaying(onPlaying, false);
                 playingStateCb = null;
+                releaseActiveBlobUrls();
               };
             } catch { /* ignore */ }
             // 播放成功反馈（方案 1，对齐 +按钮模式）：有均衡器回调时跳过
@@ -299,6 +349,10 @@ export function installPronunciationShortcut(win: Window): () => void {
       if (!raw) return; // empty = disabled
       const kb = parseKeybinding(raw);
       if (!kb || !matchesKeybinding(ev, kb)) return;
+      // 同一快捷键同时配置给加词和发音时，加词优先。stopPropagation 不会阻止
+      // 同一 Window 上的另一个 capture listener，必须在这里显式去重。
+      const addKb = parseKeybinding((getPref("addWordShortcut") as string) || "");
+      if (addKb && matchesKeybinding(ev, addKb)) return;
       if (isEditableEventTarget(ev.target)) return; // typing in inputs
       if (!activePron || !activePron.audioUrls?.length) return; // no current word
       ev.preventDefault();

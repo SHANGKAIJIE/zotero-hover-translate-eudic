@@ -31,6 +31,137 @@ const pageBundleCache = new WeakMap<
   Map<Window, Map<number, Promise<PageBundle | null>>>
 >();
 
+/**
+ * 页面几何空间索引。字符/锚点按 rect 覆盖的 64px 网格登记，最近邻按网格
+ * 逐圈扩张；只有证明圈外对象不可能更近时才停止。相比每次 mousemove 扫描
+ * 整页，密集文本页通常只访问命中点附近 1–2 圈。索引随 PageBundle 一起 GC。
+ */
+interface SpatialEntry<T> {
+  value: T;
+  rect: PdfRect;
+  order: number;
+  visitMark: number;
+}
+interface SpatialIndex<T> {
+  cellSize: number;
+  cells: Map<string, SpatialEntry<T>[]>;
+  overflow: SpatialEntry<T>[];
+  minCellX: number;
+  maxCellX: number;
+  minCellY: number;
+  maxCellY: number;
+  queryMark: number;
+}
+
+const SPATIAL_CELL = 64;
+function buildSpatialIndex<T>(values: T[], getRect: (value: T) => PdfRect | null): SpatialIndex<T> {
+  const index: SpatialIndex<T> = {
+    cellSize: SPATIAL_CELL,
+    cells: new Map(),
+    overflow: [],
+    minCellX: Infinity,
+    maxCellX: -Infinity,
+    minCellY: Infinity,
+    maxCellY: -Infinity,
+    queryMark: 0,
+  };
+  for (let order = 0; order < values.length; order++) {
+    const value = values[order];
+    const rect = getRect(value);
+    if (!rect || !rect.every(Number.isFinite)) continue;
+    const x0 = Math.floor(Math.min(rect[0], rect[2]) / SPATIAL_CELL);
+    const x1 = Math.floor(Math.max(rect[0], rect[2]) / SPATIAL_CELL);
+    const y0 = Math.floor(Math.min(rect[1], rect[3]) / SPATIAL_CELL);
+    const y1 = Math.floor(Math.max(rect[1], rect[3]) / SPATIAL_CELL);
+    const entry: SpatialEntry<T> = { value, rect, order, visitMark: -1 };
+    // 异常超大 rect 不展开成数万网格，统一放 overflow，结果仍精确。
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 256) {
+      index.overflow.push(entry);
+      continue;
+    }
+    index.minCellX = Math.min(index.minCellX, x0);
+    index.maxCellX = Math.max(index.maxCellX, x1);
+    index.minCellY = Math.min(index.minCellY, y0);
+    index.maxCellY = Math.max(index.maxCellY, y1);
+    for (let x = x0; x <= x1; x++) {
+      for (let y = y0; y <= y1; y++) {
+        const key = `${x},${y}`;
+        const bucket = index.cells.get(key);
+        if (bucket) bucket.push(entry);
+        else index.cells.set(key, [entry]);
+      }
+    }
+  }
+  return index;
+}
+
+function nearestSpatial<T>(
+  index: SpatialIndex<T>,
+  point: { x: number; y: number },
+): T | null {
+  const mark = ++index.queryMark;
+  let best: SpatialEntry<T> | null = null;
+  let bestDist = Infinity;
+  const consider = (entry: SpatialEntry<T>) => {
+    if (entry.visitMark === mark) return;
+    entry.visitMark = mark;
+    const d = rectsDist(entry.rect, [point.x, point.y, point.x, point.y]);
+    if (d < bestDist || (d === bestDist && best && entry.order < best.order)) {
+      best = entry;
+      bestDist = d;
+    }
+  };
+  for (const entry of index.overflow) consider(entry);
+  if (!index.cells.size) return (best as SpatialEntry<T> | null)?.value ?? null;
+
+  const size = index.cellSize;
+  const cx = Math.floor(point.x / size);
+  const cy = Math.floor(point.y / size);
+  const maxRing = Math.max(
+    Math.abs(index.minCellX - cx), Math.abs(index.maxCellX - cx),
+    Math.abs(index.minCellY - cy), Math.abs(index.maxCellY - cy),
+  ) + 1;
+  for (let ring = 0; ring <= maxRing; ring++) {
+    for (let x = cx - ring; x <= cx + ring; x++) {
+      for (let y = cy - ring; y <= cy + ring; y++) {
+        if (ring > 0 && Math.max(Math.abs(x - cx), Math.abs(y - cy)) !== ring) continue;
+        const bucket = index.cells.get(`${x},${y}`);
+        if (bucket) for (const entry of bucket) consider(entry);
+      }
+    }
+    // ring=0 时下界为 0，不会误停；第 r 圈结束后，圈外 rect 的距离
+    // 至少为 r*cellSize。达到该下界即可保证最近邻精确。
+    if (best && bestDist <= ring * size) {
+      return (best as SpatialEntry<T> | null)?.value ?? null;
+    }
+  }
+  return (best as SpatialEntry<T> | null)?.value ?? null;
+}
+
+const anchorSpatialCache = new WeakMap<PageBundle, SpatialIndex<number>>();
+const charSpatialCache = new WeakMap<PageBundle, SpatialIndex<WordChar>>();
+
+/** 与旧 isInGap 完全相同的逐字符容差规则，但以空间索引代替全页扫描。 */
+export function hasCharAtPoint(bundle: PageBundle, px: number, py: number): boolean {
+  let index = charSpatialCache.get(bundle);
+  if (!index) {
+    index = buildSpatialIndex(bundle.chars, (ch) => {
+      const r = ch.rect;
+      if (!r) return null;
+      const fontSize = Math.max(1, ch.fontSize || (r[3] - r[1]));
+      const tol = Math.max(1, fontSize) * 0.15;
+      return [r[0] - tol, r[1] - tol, r[2] + tol, r[3] + tol];
+    });
+    charSpatialCache.set(bundle, index);
+  }
+  const hit = nearestSpatial(index, { x: px, y: py });
+  if (hit?.rect == null) return false;
+  const r = hit.rect;
+  const tol = Math.max(1, hit.fontSize || (r[3] - r[1])) * 0.15;
+  return px >= r[0] - tol && px <= r[2] + tol &&
+    py >= r[1] - tol && py <= r[3] + tol;
+}
+
 /** 拉取一页单流数据（官方 getPageData，惰性 + 每 reader 每窗口每页缓存）。 */
 export function getPageBundle(
   reader: object,
@@ -72,6 +203,10 @@ export function getPageBundle(
   })();
 
   pageMap.set(pageIndex, promise);
+  void promise.then((bundle) => {
+    // PDF 页面尚未加载/暂时失败不应成为该页的永久缓存结果；下一次取词可重试。
+    if (!bundle && pageMap.get(pageIndex) === promise) pageMap.delete(pageIndex);
+  });
   return promise;
 }
 
@@ -347,19 +482,17 @@ export function contextAroundWord(
   };
 }
 
-/** 按 PDF 坐标取最近 anchor。 */
+/** 按 PDF 坐标取最近 anchor（空间索引，结果与全页线性扫描一致）。 */
 export function closestAnchorIndex(bundle: PageBundle, point: { x: number; y: number }): number | null {
-  let bestIndex: number | null = null;
-  let bestDistance = Infinity;
-  const pointRect: PdfRect = [point.x, point.y, point.x, point.y];
-  bundle.anchors.forEach((anchor, index) => {
-    const distance = rectsDist(fullAnchorRect(anchor), pointRect);
-    if (distance < bestDistance) {
-      bestIndex = index;
-      bestDistance = distance;
-    }
-  });
-  return bestIndex;
+  let index = anchorSpatialCache.get(bundle);
+  if (!index) {
+    index = buildSpatialIndex(
+      bundle.anchors.map((_, i) => i),
+      (i) => fullAnchorRect(bundle.anchors[i]),
+    );
+    anchorSpatialCache.set(bundle, index);
+  }
+  return nearestSpatial(index, point);
 }
 
 /** anchor 完整 rect（inlineRect 已含行高）。 */

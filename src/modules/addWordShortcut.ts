@@ -47,7 +47,10 @@ export function parseKeybinding(input: string): Keybinding | null {
 
 /** Case-insensitive key comparison (so "A" matches KeyboardEvent.key "a"). */
 export function matchesKeybinding(
-  ev: Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey">,
+  ev: Pick<
+    KeyboardEvent,
+    "key" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey"
+  >,
   kb: Keybinding,
 ): boolean {
   return (

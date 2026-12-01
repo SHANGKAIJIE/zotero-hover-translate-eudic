@@ -18,6 +18,7 @@ import type { WordChar } from "./types";
 const INJECTED_FN = "__hteFetchPageData";
 const RESULT_PROP = "__htePageDataResult";
 const READY_PROP = "__htePageDataReady";
+let pageRequestCounter = 0;
 
 export interface RawPageData {
   chars: RawChar[];
@@ -107,7 +108,9 @@ function getNativeViewerWindow(innerWin: Window): Window | null {
       try {
         const native = (win as any).wrappedJSObject ?? win;
         if (native?.PDFViewerApplication) return native;
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       try {
         const iframes = win.document?.querySelectorAll?.("iframe");
         if (iframes) {
@@ -118,10 +121,14 @@ function getNativeViewerWindow(innerWin: Window): Window | null {
                 const found = walk(cw, depth + 1);
                 if (found) return found;
               }
-            } catch { /* cross-origin */ }
+            } catch {
+              /* cross-origin */
+            }
           }
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       return null;
     };
     return walk(innerWin, 0);
@@ -139,7 +146,18 @@ function getNativeViewerWindow(innerWin: Window): Window | null {
  */
 function ensureInjected(nativeWin: Window): boolean {
   try {
-    if ((nativeWin as any)[INJECTED_FN]) return true;
+    if (
+      (nativeWin as any)[INJECTED_FN] &&
+      (nativeWin as any).__htePdfBridgeVersion === 2
+    ) {
+      return true;
+    }
+    // 热更新/重载时替换仍使用共享结果槽位的旧桥接函数。
+    try {
+      delete (nativeWin as any)[INJECTED_FN];
+    } catch {
+      /* ignore */
+    }
 
     const FN = INJECTED_FN;
     const RPY = READY_PROP;
@@ -160,33 +178,43 @@ function ensureInjected(nativeWin: Window): boolean {
       "paragraphBreakAfter: !!(ch && ch.paragraphBreakAfter), " +
       "ignorable: !!(ch && ch.ignorable) });";
 
-    const src = "(function(){" +
-      "window." + FN + " = function(pageIndex, selfWin){" +
-        "var w = selfWin || window;" +
-        "var app = w.PDFViewerApplication;" +
-        "var doc = app && app.pdfDocument;" +
-        "w." + RPY + " = false;" +
-        "w." + RSP + " = null;" +
-        "if (!doc || typeof doc.getPageData !== 'function') { w." + RPY + " = true; return; }" +
-        "try {" +
-          "doc.getPageData({ pageIndex: pageIndex }).then(function(data){" +
-            "var src = Array.isArray(data && data.chars) ? data.chars : [];" +
-            "var chars = [];" +
-            "for (var i = 0; i < src.length; i++) {" +
-              "var ch = src[i];" +
-              "if (!ch || typeof ch.c !== 'string' || ch.c === 'undefined' || ch.c === 'null') continue;" +
-              "if (!Array.isArray(ch.rect) || ch.rect.length < 4) continue;" +
-              PUSH_CHAR +
-            "}" +
-            "var viewBox = (Array.isArray(data && data.viewBox) && data.viewBox.length >= 4) ? [Number(data.viewBox[0]), Number(data.viewBox[1]), Number(data.viewBox[2]), Number(data.viewBox[3])] : null;" +
-            "var sample = '';" +
-            "for (var s = 0; s < Math.min(30, chars.length); s++) { sample += chars[s].c; }" +
-            "w." + RSP + " = JSON.stringify({ chars: chars, viewBox: viewBox, sample: sample });" +
-            "w." + RPY + " = true;" +
-          "}).catch(function(){ w." + RPY + " = true; });" +
-        "} catch (e) { w." + RPY + " = true; }" +
+    const src =
+      "(function(){" +
+      "window." +
+      FN +
+      " = function(pageIndex, selfWin, requestId){" +
+      "var suffix = '_' + String(requestId || 'default');" +
+      "var readyKey = '" +
+      RPY +
+      "' + suffix;" +
+      "var resultKey = '" +
+      RSP +
+      "' + suffix;" +
+      "var w = selfWin || window;" +
+      "var app = w.PDFViewerApplication;" +
+      "var doc = app && app.pdfDocument;" +
+      "w[readyKey] = false;" +
+      "w[resultKey] = null;" +
+      "if (!doc || typeof doc.getPageData !== 'function') { w[readyKey] = true; return; }" +
+      "try {" +
+      "doc.getPageData({ pageIndex: pageIndex }).then(function(data){" +
+      "var src = Array.isArray(data && data.chars) ? data.chars : [];" +
+      "var chars = [];" +
+      "for (var i = 0; i < src.length; i++) {" +
+      "var ch = src[i];" +
+      "if (!ch || typeof ch.c !== 'string' || ch.c === 'undefined' || ch.c === 'null') continue;" +
+      "if (!Array.isArray(ch.rect) || ch.rect.length < 4) continue;" +
+      PUSH_CHAR +
+      "}" +
+      "var viewBox = (Array.isArray(data && data.viewBox) && data.viewBox.length >= 4) ? [Number(data.viewBox[0]), Number(data.viewBox[1]), Number(data.viewBox[2]), Number(data.viewBox[3])] : null;" +
+      "var sample = '';" +
+      "for (var s = 0; s < Math.min(30, chars.length); s++) { sample += chars[s].c; }" +
+      "w[resultKey] = JSON.stringify({ chars: chars, viewBox: viewBox, sample: sample });" +
+      "w[readyKey] = true;" +
+      "}).catch(function(){ w[readyKey] = true; });" +
+      "} catch (e) { w[readyKey] = true; }" +
       "};" +
-    "})();";
+      "})();";
 
     let ok = false;
     try {
@@ -195,81 +223,136 @@ function ensureInjected(nativeWin: Window): boolean {
         nw.eval(src);
         ok = !!nw[INJECTED_FN];
       }
-    } catch { /* fall through */ }
+    } catch {
+      /* fall through */
+    }
     if (!ok) {
       // 兜底：exportFunction 注入（仅当 eval 不可用时）
       try {
-        const Cu = (globalThis as any).Components?.utils ?? (globalThis as any).Cu;
-        const fallbackFn = function (this: any, pageIndex: number, selfWin?: any): void {
+        const Cu =
+          (globalThis as any).Components?.utils ?? (globalThis as any).Cu;
+        const fallbackFn = function (
+          this: any,
+          pageIndex: number,
+          selfWin?: any,
+          requestId?: string,
+        ): void {
+          const w = selfWin || this;
+          const suffix = `_${requestId || "default"}`;
+          const readyKey = `${READY_PROP}${suffix}`;
+          const resultKey = `${RESULT_PROP}${suffix}`;
           try {
-            const w = selfWin || this;
             const app = w?.PDFViewerApplication;
             const doc = app?.pdfDocument ?? null;
             if (!doc || typeof doc.getPageData !== "function") {
-              w[READY_PROP] = true;
+              w[readyKey] = true;
               return;
             }
-            w[READY_PROP] = false;
-            doc.getPageData({ pageIndex }).then((data: any) => {
-              try {
-                const src = Array.isArray(data?.chars) ? data.chars : [];
-                const chars = src
-                  .map((ch: any) => {
-                    if (typeof ch?.c !== "string" || !Array.isArray(ch?.rect) || ch.rect.length < 4) return null;
-                    return {
-                      c: ch.c,
-                      u: typeof ch.u === "string" ? ch.u : ch.c,
-                      offset: typeof ch.offset === "number" ? ch.offset : -1,
-                      rect: [Number(ch.rect[0]), Number(ch.rect[1]), Number(ch.rect[2]), Number(ch.rect[3])],
-                      inlineRect:
-                        Array.isArray(ch?.inlineRect) && ch.inlineRect.length >= 4
-                          ? [Number(ch.inlineRect[0]), Number(ch.inlineRect[1]), Number(ch.inlineRect[2]), Number(ch.inlineRect[3])]
-                          : null,
-                      baseline: typeof ch.baseline === "number" ? ch.baseline : 0,
-                      fontSize: typeof ch.fontSize === "number" ? ch.fontSize : 0,
-                      rotation: typeof ch.rotation === "number" ? ch.rotation : 0,
-                      spaceAfter: !!(ch && ch.spaceAfter),
-                      lineBreakAfter: !!(ch && ch.lineBreakAfter),
-                      wordBreakAfter: !!(ch && ch.wordBreakAfter),
-                      paragraphBreakAfter: !!(ch && ch.paragraphBreakAfter),
-                      ignorable: !!(ch && ch.ignorable),
-                    };
-                  })
-                  .filter((ch: any) => !!ch);
-                const viewBox =
-                  Array.isArray(data?.viewBox) && data.viewBox.length >= 4
-                    ? [Number(data.viewBox[0]), Number(data.viewBox[1]), Number(data.viewBox[2]), Number(data.viewBox[3])]
-                    : null;
-                w[RESULT_PROP] = JSON.stringify({ chars, viewBox });
-              } catch { /* ignore */ }
-              w[READY_PROP] = true;
-            }).catch(() => {
-              w[READY_PROP] = true;
-            });
+            w[readyKey] = false;
+            doc
+              .getPageData({ pageIndex })
+              .then((data: any) => {
+                try {
+                  const src = Array.isArray(data?.chars) ? data.chars : [];
+                  const chars = src
+                    .map((ch: any) => {
+                      if (
+                        typeof ch?.c !== "string" ||
+                        !Array.isArray(ch?.rect) ||
+                        ch.rect.length < 4
+                      )
+                        return null;
+                      return {
+                        c: ch.c,
+                        u: typeof ch.u === "string" ? ch.u : ch.c,
+                        offset: typeof ch.offset === "number" ? ch.offset : -1,
+                        rect: [
+                          Number(ch.rect[0]),
+                          Number(ch.rect[1]),
+                          Number(ch.rect[2]),
+                          Number(ch.rect[3]),
+                        ],
+                        inlineRect:
+                          Array.isArray(ch?.inlineRect) &&
+                          ch.inlineRect.length >= 4
+                            ? [
+                                Number(ch.inlineRect[0]),
+                                Number(ch.inlineRect[1]),
+                                Number(ch.inlineRect[2]),
+                                Number(ch.inlineRect[3]),
+                              ]
+                            : null,
+                        baseline:
+                          typeof ch.baseline === "number" ? ch.baseline : 0,
+                        fontSize:
+                          typeof ch.fontSize === "number" ? ch.fontSize : 0,
+                        rotation:
+                          typeof ch.rotation === "number" ? ch.rotation : 0,
+                        spaceAfter: !!(ch && ch.spaceAfter),
+                        lineBreakAfter: !!(ch && ch.lineBreakAfter),
+                        wordBreakAfter: !!(ch && ch.wordBreakAfter),
+                        paragraphBreakAfter: !!(ch && ch.paragraphBreakAfter),
+                        ignorable: !!(ch && ch.ignorable),
+                      };
+                    })
+                    .filter((ch: any) => !!ch);
+                  const viewBox =
+                    Array.isArray(data?.viewBox) && data.viewBox.length >= 4
+                      ? [
+                          Number(data.viewBox[0]),
+                          Number(data.viewBox[1]),
+                          Number(data.viewBox[2]),
+                          Number(data.viewBox[3]),
+                        ]
+                      : null;
+                  w[resultKey] = JSON.stringify({ chars, viewBox });
+                } catch {
+                  /* ignore */
+                }
+                w[readyKey] = true;
+              })
+              .catch(() => {
+                w[readyKey] = true;
+              });
           } catch {
-            try { (selfWin || this)[READY_PROP] = true; } catch { /* ignore */ }
+            try {
+              w[readyKey] = true;
+            } catch {
+              /* ignore */
+            }
           }
         };
         if (Cu?.exportFunction) {
           Cu.exportFunction(fallbackFn, nativeWin, { defineAs: INJECTED_FN });
           ok = !!(nativeWin as any)[INJECTED_FN];
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
+    if (ok) (nativeWin as any).__htePdfBridgeVersion = 2;
     return ok;
   } catch {
     return false;
   }
 }
 
-/** 等待 iframe 内处理完成（轮询 READY_PROP）。 */
-async function waitForReady(nativeWin: Window, timeoutMs = 8000): Promise<boolean> {
+/** 等待指定请求的独立完成标记。 */
+async function waitForReady(
+  nativeWin: Window,
+  readyProp: string,
+  timeoutMs = 8000,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
-      if ((nativeWin as any)[READY_PROP]) return true;
-    } catch { /* ignore */ }
-    await new Promise((r) => setTimeout(r, 50));
+      if ((nativeWin as any)[readyProp]) return true;
+    } catch {
+      /* ignore */
+    }
+    // 首次取页位于高亮关键路径，8ms 轮询把旧 50ms 粒度的平均额外等待
+    // 从约 25ms 降到约 4ms；完成标记仍由独立请求槽位提供。
+    await new Promise((r) => setTimeout(r, 8));
   }
   return false;
 }
@@ -288,16 +371,19 @@ export async function fetchPageDataCompact(
     logPdfAccess("fetchPageDataCompact: inject failed");
     return null;
   }
+  const requestId = `${Date.now().toString(36)}_${(++pageRequestCounter).toString(36)}`;
+  const readyProp = `${READY_PROP}_${requestId}`;
+  const resultProp = `${RESULT_PROP}_${requestId}`;
   try {
-    (nativeWin as any)[READY_PROP] = false;
-    (nativeWin as any)[RESULT_PROP] = null;
-    (nativeWin as any)[INJECTED_FN](pageIndex, nativeWin);
-    const ready = await waitForReady(nativeWin);
+    (nativeWin as any)[readyProp] = false;
+    (nativeWin as any)[resultProp] = null;
+    (nativeWin as any)[INJECTED_FN](pageIndex, nativeWin, requestId);
+    const ready = await waitForReady(nativeWin, readyProp);
     if (!ready) {
       logPdfAccess(`fetchPageDataCompact: timeout waiting page ${pageIndex}`);
       return null;
     }
-    const json = (nativeWin as any)[RESULT_PROP];
+    const json = (nativeWin as any)[resultProp];
     if (typeof json !== "string" || !json) {
       logPdfAccess(`fetchPageDataCompact: empty result page ${pageIndex}`);
       return null;
@@ -308,16 +394,35 @@ export async function fetchPageDataCompact(
       viewBox: Array.isArray(parsed?.viewBox) ? parsed.viewBox : null,
     };
   } catch (e) {
-    logPdfAccess(`fetchPageDataCompact error: ${String((e as any)?.message || e)}`);
+    logPdfAccess(
+      `fetchPageDataCompact error: ${String((e as any)?.message || e)}`,
+    );
     return null;
+  } finally {
+    try {
+      delete (nativeWin as any)[readyProp];
+    } catch {
+      /* ignore */
+    }
+    try {
+      delete (nativeWin as any)[resultProp];
+    } catch {
+      /* ignore */
+    }
   }
 }
 
 /** 规范化 RawChar → WordChar（清除非有限数值，保证后续几何运算安全）。 */
-export function rawCharToWordChar(raw: RawChar, fallbackIndex: number): WordChar | null {
+export function rawCharToWordChar(
+  raw: RawChar,
+  fallbackIndex: number,
+): WordChar | null {
   const rect = rectOf(raw.rect);
   if (!rect) return null;
-  const inlineRect = raw.inlineRect && raw.inlineRect.length >= 4 ? rectOf(raw.inlineRect) : undefined;
+  const inlineRect =
+    raw.inlineRect && raw.inlineRect.length >= 4
+      ? rectOf(raw.inlineRect)
+      : undefined;
   return {
     c: raw.c,
     u: raw.u && raw.u.length > 0 ? raw.u : raw.c,

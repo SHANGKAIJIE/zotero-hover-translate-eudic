@@ -14,55 +14,67 @@ import { getPref, registerPrefObserver } from "../utils/prefs";
 import { getString } from "../utils/locale";
 import { isSingleEnglishWord, wordRangeAtOffset } from "./util";
 import { toLemma } from "./lemmatize";
-import { createEudicClientFromPrefs } from "./eudic";
-import { createMaimemoClientFromPrefs } from "./maimemo";
-import { createShanbayClientFromPrefs } from "./shanbay";
-import { addWord as addWordToLocal } from "./localWordbook";
 import { setActiveAddBtn } from "./addWordShortcut";
 import { getAllReaders, getReaderInnerWindow } from "../utils/window";
-import { fetchDictResult, extractPhonetic, stripAudioText } from "./hoverTranslate";
+import {
+  fetchDictResult,
+  extractPhonetic,
+  stripAudioText,
+  addWordToEudic as addWordToEudicUnified,
+} from "./hoverTranslate";
 import { suggestAbbr, addTermToTerminology } from "./terminology";
 import { syncTermAnnotation } from "./annotationSync";
 import { buildSourceLink } from "./zoteroNote";
+import { hasWordbookStorage } from "./wordbookStorage";
 import { injectTermDialogStyle } from "./termDialogStyle";
 
 let registered = false;
 let listener: ((event: any) => void) | null = null;
-let prefObserverSymbol: symbol | null = null;
+let prefObserverSymbols: symbol[] = [];
+
+function submitWordQuietly(
+  ...args: Parameters<typeof addWordToEudicUnified>
+): void {
+  void addWordToEudicUnified(...args).catch((e: unknown) => {
+    try {
+      Zotero.debug(`[selection] background add failed: ${String(e)}`);
+    } catch {
+      /* ignore */
+    }
+  });
+}
 
 export function registerSelectionButton() {
-  // Watch the enableEudicSync / enableTerminology prefs and register/unregister accordingly.
-  prefObserverSymbol = registerPrefObserver("enableEudicSync", () => {
-    syncRegistration();
-  });
-  try {
-    (Zotero as any).Prefs.registerObserver?.(addonID(), "enableTerminology", () => {
-      syncRegistration();
-    });
-  } catch { /* ignore */ }
+  if (prefObserverSymbols.length === 0) {
+    // 两个偏好统一走同一封装，并保存句柄供卸载；直接混用 Zotero.Prefs
+    // 的另一种调用形式会导致 enableTerminology 变更监听不生效。
+    for (const key of ["enableEudicSync", "enableTerminology"] as const) {
+      prefObserverSymbols.push(
+        registerPrefObserver(key, () => syncRegistration()),
+      );
+    }
+  }
   syncRegistration();
 }
 
-function addonID(): string {
-  return (config as any).addonID || "hover-translate-eudic@zotero-plugins.dev";
-}
-
 export function unregisterSelectionButton() {
+  for (const symbol of prefObserverSymbols) {
+    try {
+      (Zotero.Prefs as any).unregisterObserver(symbol);
+    } catch {
+      /* ignore */
+    }
+  }
+  prefObserverSymbols = [];
   doUnregister();
 }
 
 function syncRegistration() {
-  const platform = getPref("wordbookPlatform") as string;
-  const hasStorage = platform === "maimemo"
-    ? !!getPref("maimemoToken")
-    : platform === "shanbay"
-      ? !!getPref("shanbayToken")
-      : platform === "local"
-      ? true
-      : !!getPref("eudicToken");
+  const hasStorage = hasWordbookStorage();
   // 生词本同步 或 术语库 任一开启即注册划词弹窗监听
   const shouldEnable =
-    (getPref("enableEudicSync") && hasStorage) || !!getPref("enableTerminology");
+    (getPref("enableEudicSync") && hasStorage) ||
+    !!getPref("enableTerminology");
   if (shouldEnable && !registered) {
     doRegister();
   } else if (!shouldEnable && registered) {
@@ -108,6 +120,8 @@ function doUnregister() {
   }
   registered = false;
   listener = null;
+  // 卸载后不能残留旧弹窗按钮引用，否则快捷键可能点击已失效的 DOM。
+  setActiveAddBtn(null);
 }
 
 function onRenderTextSelectionPopup(event: any) {
@@ -116,7 +130,8 @@ function onRenderTextSelectionPopup(event: any) {
   const annot = event?.params?.annotation;
   const pageIndex = annot?.position?.pageIndex;
   /** PDF user-space rects [x1,y1,x2,y2] from Zotero annotation position. */
-  const pdfRects: [number, number, number, number][] | undefined = annot?.position?.rects;
+  const pdfRects: [number, number, number, number][] | undefined =
+    annot?.position?.rects;
   // Resolve the reader instance for this event (for attachmentID).
   const reader: any = event?.reader || event?.params?.reader || null;
 
@@ -126,15 +141,9 @@ function onRenderTextSelectionPopup(event: any) {
   // 生词本按钮条件：enableEudicSync + 场景 + 单词 + 平台有存储
   const scenePref = getPref("buttonShowScene");
   const sceneOk = scenePref === "both" || scenePref === "selection";
-  const platform = getPref("wordbookPlatform") as string;
-  const hasStorage = platform === "maimemo"
-    ? !!getPref("maimemoToken")
-    : platform === "shanbay"
-      ? !!getPref("shanbayToken")
-      : platform === "local"
-      ? true
-      : !!getPref("eudicToken");
-  const showWordBtn = getPref("enableEudicSync") && sceneOk && isWord && hasStorage;
+  const hasStorage = hasWordbookStorage();
+  const showWordBtn =
+    getPref("enableEudicSync") && sceneOk && isWord && hasStorage;
   // 术语库按钮条件：开启术语库 + 文本非空（单词与短语均可；1 字符忽略）
   const showTermBtn = termEnabled && selectedText.length >= 2;
 
@@ -192,7 +201,9 @@ function onRenderTextSelectionPopup(event: any) {
           const match = ta.value.split("\n")[0].match(/\[([^\]]+?)\]/);
           if (match) phon = match[1];
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       // When the wordbook platform is zotero/local (or annotation translate is
       // enabled, or 同步至本地=本地/Zotero 笔记), fetch the full dictionary
       // entry — it carries the phonetic (audio/text) that the short textarea
@@ -200,19 +211,29 @@ function onRenderTextSelectionPopup(event: any) {
       // hover path. (2026-08-24: 补 syncToLocal 场景，不再受注释开关限制)
       const platform = getPref("wordbookPlatform") as string;
       const syncToLocal = getPref("syncToLocal") as string;
-      if (trResult && reader && (platform === "zotero" || platform === "local" ||
-          syncToLocal === "local" || syncToLocal === "zotero" ||
-          (getPref("enableAnnotationSync") && getPref("enableAnnotationTranslate")))) {
+      if (
+        reader &&
+        (platform === "zotero" ||
+          platform === "local" ||
+          syncToLocal === "local" ||
+          syncToLocal === "zotero" ||
+          (getPref("enableAnnotationSync") &&
+            getPref("enableAnnotationTranslate")))
+      ) {
         try {
+          const dictWord =
+            getPref("lemmaMode") === "lemma"
+              ? toLemma(selectedText)
+              : selectedText;
           (globalThis as any).Zotero?.debug?.(
             `[hte-ann] selectionButton: fetching dict result for wordbook/annotation, ` +
-            `word="${selectedText}"`,
+              `word="${selectedText}", dictWord="${dictWord}"`,
           );
-          const dict = await fetchDictResult(selectedText, reader);
+          const dict = await fetchDictResult(dictWord, reader);
           if (dict?.result) {
             (globalThis as any).Zotero?.debug?.(
               `[hte-ann] selectionButton: dict result len=${dict.result.length}, ` +
-              `using dict result as trResult for wordbook`,
+                `using dict result as trResult for wordbook`,
             );
             trResult = dict.result;
           } else {
@@ -235,7 +256,11 @@ function onRenderTextSelectionPopup(event: any) {
           );
         }
       }
-      const contextLine = findContextFromReaders(selectedText, undefined, pageIndex);
+      const contextLine = findContextFromReaders(
+        selectedText,
+        undefined,
+        pageIndex,
+      );
       // Build annotation context for syncWordAnnotation (selection scene).
       let annotationCtx: any = undefined;
       try {
@@ -243,15 +268,39 @@ function onRenderTextSelectionPopup(event: any) {
         try {
           (globalThis as any).Zotero?.debug?.(
             `[hte-ann] selectionButton: building ctx, reader.itemID=${reader?.itemID}, ` +
-            `reader._item?.id=${reader?._item?.id}, resolved attachmentID=${attachmentID}, ` +
-            `pdfRectsLen=${pdfRects?.length}, pageIndex=${pageIndex}`,
+              `reader._item?.id=${reader?._item?.id}, resolved attachmentID=${attachmentID}, ` +
+              `pdfRectsLen=${pdfRects?.length}, pageIndex=${pageIndex}`,
           );
-        } catch { /* ignore */ }
-        if (attachmentID && pdfRects && pdfRects.length > 0 && pageIndex != null) {
+        } catch {
+          /* ignore */
+        }
+        if (
+          attachmentID &&
+          pdfRects &&
+          pdfRects.length > 0 &&
+          pageIndex != null
+        ) {
           annotationCtx = { attachmentID, reader, pdfRects, pageIndex };
         }
-      } catch { /* ignore */ }
-      const ok = await addWordToEudic(selectedText, trResult, phon, annotationCtx, contextLine);
+      } catch {
+        /* ignore */
+      }
+      let ok = false;
+      try {
+        ok = await addWordToEudicUnified(
+          selectedText,
+          trResult,
+          phon,
+          annotationCtx,
+          contextLine,
+        );
+      } catch (e) {
+        try {
+          Zotero.debug(`[selection] add word failed: ${String(e)}`);
+        } catch {
+          /* ignore */
+        }
+      }
       wordBtn!.textContent = ok
         ? getString("wordbtn-added")
         : getString("wordbtn-failed");
@@ -288,7 +337,9 @@ function onRenderTextSelectionPopup(event: any) {
           }
           await new Promise((r) => setTimeout(r, 200));
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       // 构建原文跳转链接 src（复用 zoteroNote.buildSourceLink）
       let src = "";
       let annotationCtx: any = undefined;
@@ -297,13 +348,27 @@ function onRenderTextSelectionPopup(event: any) {
         const item = attachmentID ? Zotero.Items.get(attachmentID) : null;
         const key = item?.key;
         const libraryID = item?.libraryID;
-        if (key && libraryID != null && pageIndex != null && pdfRects && pdfRects.length > 0) {
-          src = buildSourceLink({ attachmentKey: key, libraryID, pageIndex, rects: pdfRects });
+        if (
+          key &&
+          libraryID != null &&
+          pageIndex != null &&
+          pdfRects &&
+          pdfRects.length > 0
+        ) {
+          src = buildSourceLink({
+            attachmentKey: key,
+            libraryID,
+            pageIndex,
+            rects: pdfRects,
+          });
           annotationCtx = { attachmentID, reader, pdfRects, pageIndex };
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       // 弹窗任何异常都必须让按钮恢复（绝不卡在「添加中…」）
       let saved = false;
+      let dialogError = false;
       try {
         saved = await openAddTermDialog(doc, {
           term: selectedText,
@@ -312,11 +377,20 @@ function onRenderTextSelectionPopup(event: any) {
           annotationCtx,
         });
       } catch (e) {
+        dialogError = true;
         try {
           (globalThis as any).Zotero?.debug?.(
             `[hover-translate-eudic/term] openAddTermDialog error: ${String(e)}`,
           );
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
+      }
+      if (!saved && !dialogError) {
+        // 用户主动取消不是失败：立即恢复，不显示红色/失败文案。
+        termBtn!.textContent = getString("termbtn-add");
+        termBtn!.removeAttribute("disabled");
+        return;
       }
       termBtn!.textContent = saved
         ? getString("termbtn-added")
@@ -331,7 +405,9 @@ function onRenderTextSelectionPopup(event: any) {
 
   append(row);
   // 加词快捷键：注册 +生词本 按钮为当前活跃按钮（快捷键仅作用于生词本）。
-  if (wordBtn) setActiveAddBtn(wordBtn);
+  if (wordBtn) {
+    setActiveAddBtn(wordBtn);
+  }
 
   // Place the button row right after Translate for Zotero's translation textarea
   // (class "zoteropdftranslate-popup-textarea"). The textarea may be created
@@ -363,7 +439,11 @@ function onRenderTextSelectionPopup(event: any) {
   // Use retry to wait for pdf-translate's async textarea population.
   if (getPref("addWordMode") === "auto") {
     // Capture context_line once (readers don't change between retries)
-    const contextLine = findContextFromReaders(selectedText, undefined, pageIndex);
+    const contextLine = findContextFromReaders(
+      selectedText,
+      undefined,
+      pageIndex,
+    );
     // Build annotation context for syncWordAnnotation (selection scene).
     let autoAnnotationCtx: any = undefined;
     try {
@@ -371,14 +451,23 @@ function onRenderTextSelectionPopup(event: any) {
       try {
         (globalThis as any).Zotero?.debug?.(
           `[hte-ann] selectionButton(auto): building ctx, reader.itemID=${reader?.itemID}, ` +
-          `reader._item?.id=${reader?._item?.id}, resolved attachmentID=${attachmentID}, ` +
-          `pdfRectsLen=${pdfRects?.length}, pageIndex=${pageIndex}`,
+            `reader._item?.id=${reader?._item?.id}, resolved attachmentID=${attachmentID}, ` +
+            `pdfRectsLen=${pdfRects?.length}, pageIndex=${pageIndex}`,
         );
-      } catch { /* ignore */ }
-      if (attachmentID && pdfRects && pdfRects.length > 0 && pageIndex != null) {
+      } catch {
+        /* ignore */
+      }
+      if (
+        attachmentID &&
+        pdfRects &&
+        pdfRects.length > 0 &&
+        pageIndex != null
+      ) {
         autoAnnotationCtx = { attachmentID, reader, pdfRects, pageIndex };
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     const tryAutoAdd = (attempt: number) => {
       let trResult = "";
       let phon = "";
@@ -391,7 +480,9 @@ function onRenderTextSelectionPopup(event: any) {
           const match = ta.value.split("\n")[0].match(/\[([^\]]+?)\]/);
           if (match) phon = match[1];
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       if (trResult) {
         // When the wordbook platform is zotero/local (or annotation translate
         // is enabled, or 同步至本地=本地/Zotero 笔记), fetch the full
@@ -399,43 +490,73 @@ function onRenderTextSelectionPopup(event: any) {
         // phonetic from it. (2026-08-24: 补 syncToLocal 场景)
         const platform = getPref("wordbookPlatform") as string;
         const syncToLocal = getPref("syncToLocal") as string;
-        if (reader && (platform === "zotero" || platform === "local" ||
-            syncToLocal === "local" || syncToLocal === "zotero" ||
-            (getPref("enableAnnotationSync") && getPref("enableAnnotationTranslate")))) {
+        if (
+          reader &&
+          (platform === "zotero" ||
+            platform === "local" ||
+            syncToLocal === "local" ||
+            syncToLocal === "zotero" ||
+            (getPref("enableAnnotationSync") &&
+              getPref("enableAnnotationTranslate")))
+        ) {
+          const dictWord =
+            getPref("lemmaMode") === "lemma"
+              ? toLemma(selectedText)
+              : selectedText;
           (globalThis as any).Zotero?.debug?.(
             `[hte-ann] selectionButton(auto): fetching dict result for wordbook/annotation, ` +
-            `word="${selectedText}"`,
+              `word="${selectedText}", dictWord="${dictWord}"`,
           );
-          fetchDictResult(selectedText, reader).then((dict) => {
-            if (dict?.result) {
-              (globalThis as any).Zotero?.debug?.(
-                `[hte-ann] selectionButton(auto): dict result len=${dict.result.length}, ` +
-                `using dict result as trResult for wordbook`,
-              );
-              trResult = dict.result;
-            } else {
-              (globalThis as any).Zotero?.debug?.(
-                `[hte-ann] selectionButton(auto): dict result empty, keeping textarea trResult`,
-              );
-            }
-            // 音标：与悬停路径一致（audio → stripAudioText → extractPhonetic → /.../）
-            if (dict) {
-              if (!phon && dict.audio?.length > 0) {
-                const raw = (dict.audio[0].text || "").trim();
-                if (raw) phon = stripAudioText(raw);
+          fetchDictResult(dictWord, reader)
+            .then((dict) => {
+              if (dict?.result) {
+                (globalThis as any).Zotero?.debug?.(
+                  `[hte-ann] selectionButton(auto): dict result len=${dict.result.length}, ` +
+                    `using dict result as trResult for wordbook`,
+                );
+                trResult = dict.result;
+              } else {
+                (globalThis as any).Zotero?.debug?.(
+                  `[hte-ann] selectionButton(auto): dict result empty, keeping textarea trResult`,
+                );
               }
-              if (!phon) phon = extractPhonetic(dict.result || "");
-              if (phon) phon = "/" + phon + "/";
-            }
-            void addWordToEudic(selectedText, trResult, phon, autoAnnotationCtx, contextLine);
-          }).catch((e) => {
-            (globalThis as any).Zotero?.debug?.(
-              `[hte-ann] selectionButton(auto): fetchDictResult error: ${String(e)}`,
-            );
-            void addWordToEudic(selectedText, trResult, phon, autoAnnotationCtx, contextLine);
-          });
+              // 音标：与悬停路径一致（audio → stripAudioText → extractPhonetic → /.../）
+              if (dict) {
+                if (!phon && dict.audio?.length > 0) {
+                  const raw = (dict.audio[0].text || "").trim();
+                  if (raw) phon = stripAudioText(raw);
+                }
+                if (!phon) phon = extractPhonetic(dict.result || "");
+                if (phon) phon = "/" + phon + "/";
+              }
+              submitWordQuietly(
+                selectedText,
+                trResult,
+                phon,
+                autoAnnotationCtx,
+                contextLine,
+              );
+            })
+            .catch((e) => {
+              (globalThis as any).Zotero?.debug?.(
+                `[hte-ann] selectionButton(auto): fetchDictResult error: ${String(e)}`,
+              );
+              submitWordQuietly(
+                selectedText,
+                trResult,
+                phon,
+                autoAnnotationCtx,
+                contextLine,
+              );
+            });
         } else {
-          void addWordToEudic(selectedText, trResult, phon, autoAnnotationCtx, contextLine);
+          submitWordQuietly(
+            selectedText,
+            trResult,
+            phon,
+            autoAnnotationCtx,
+            contextLine,
+          );
         }
       } else if (attempt < 3) {
         // Retry with progressive delay: 150ms → 400ms
@@ -443,223 +564,32 @@ function onRenderTextSelectionPopup(event: any) {
         setTimeout(() => tryAutoAdd(attempt + 1), delay);
       } else {
         // Fallback: add word without phon/exp
-        void addWordToEudic(selectedText, "", "", autoAnnotationCtx, contextLine);
+        submitWordQuietly(selectedText, "", "", autoAnnotationCtx, contextLine);
       }
     };
     tryAutoAdd(1);
   }
 }
 
-async function addWordToEudic(
-  word: string,
-  translateResult?: string,
-  phon?: string,
-  annotationCtx?: {
-    attachmentID: number;
-    reader?: any;
-    pdfRects?: [number, number, number, number][];
-    pageIndex?: number;
-  },
-  /** 例句原文（PDF 上下文句子）；成功加词后写入记忆 JSON ctx（M2）。 */
-  contextLine?: string,
-): Promise<boolean> {
-  // Lemmatise inflected forms to dictionary headwords before API call
-  // when lemmaMode is "lemma"; skip lemmatisation when "inflected".
-  const raw = getPref("lemmaMode") === "lemma" ? toLemma(word) : word;
-  // Remove sentence-case capitalization (e.g. "Subsequently" → "subsequently")
-  // but preserve true acronyms / all-caps words (e.g. "NASA" stays "NASA").
-  const lemma =
-    word === word.toUpperCase() && word.length > 1
-      ? raw
-      : raw.toLowerCase();
-  if (lemma !== word) {
-    try {
-      Zotero.debug(
-        `[hover-translate-eudic] lemmatise: "${word}" → "${lemma}"`
-      );
-    } catch { /* ignore */ }
-  }
-  const platform = getPref("wordbookPlatform") as string;
-  // 构建原文跳转链接（zotero://open-pdf/...），供本地生词表 / Zotero 笔记条目跳转使用
-  let src = "";
-  try {
-    const item: any = annotationCtx?.reader?.item ?? annotationCtx?.reader?._item;
-    if (item?.key) {
-      const { buildSourceLink } = await import("./zoteroNote");
-      src = buildSourceLink({
-        attachmentKey: item.key,
-        libraryID: item.libraryID,
-        pageIndex: annotationCtx?.pageIndex,
-        rects: annotationCtx?.pdfRects,
-      });
-    }
-  } catch { /* ignore */ }
-  let ok = false;
-  if (platform === "maimemo") {
-    const client = createMaimemoClientFromPrefs();
-    if (!client) return false;
-    const categoryId = getPref("maimemoCategoryId") as string;
-    const res = await client.addWord(word.toLowerCase(), categoryId);
-    ok = res.success;
-  } else if (platform === "local") {
-    // 翻译成功（有释义）→ 正常行；失败 → status=failed, tries=1，
-    // 重启 Zotero 后自动重试补全（见 localWordbook.retryFailedLocalWords）
-    const hasResult = !!(translateResult && translateResult.trim());
-    ok = await addWordToLocal({
-      word: lemma,
-      phon: phon || "",
-      exp: translateResult || "",
-      src,
-      status: hasResult ? "" : "failed",
-      tries: hasResult ? 0 : 1,
-    });
-  } else if (platform === "shanbay") {
-    const client = createShanbayClientFromPrefs();
-    if (!client) return false;
-    const res = await client.addWord(word.toLowerCase());
-    ok = res.success;
-  } else if (platform === "zotero") {
-    // 划词场景：写入 Zotero 笔记（与悬停场景同一实现）
-    const { addWordToNote, getNoteTitle } = await import("./zoteroNote");
-    // 翻译成功（有释义）→ completed（不渲染图标）；失败 → failed（渲染 ❌）
-    const hasResult = !!(translateResult && translateResult.trim());
-    ok = await addWordToNote({
-      title: getNoteTitle(),
-      word: lemma,
-      phon: phon || "",
-      exp: translateResult || "",
-      src,
-      status: hasResult ? "completed" : "failed",
-      tries: hasResult ? 0 : 1,
-    });
-  } else {
-    // platform === "eudic" (explicit guard, not fallthrough)
-    if (platform !== "eudic") {
-      Zotero.debug(`[hover-translate-eudic/selection] unknown platform="${platform}", skipping`);
-      return false;
-    }
-    const client = createEudicClientFromPrefs();
-    if (!client) return false;
-    const categoryId = getPref("eudicCategoryId");
-    const res = await client.addWord(lemma, categoryId);
-    ok = res.success;
-  }
-
-  // 同步至本地：平台为云端（欧路/扇贝/墨墨）时，若开启「同步至本地」，
-  // 额外将单词写入本地生词表 / Zotero 笔记（词形还原与主平台一致）。
-  if (ok && (platform === "eudic" || platform === "shanbay" || platform === "maimemo")) {
-    const syncMode = getPref("syncToLocal") as string;
-    if (syncMode === "local") {
-      try {
-        const hasResult = !!(translateResult && translateResult.trim());
-        await addWordToLocal({
-          word: lemma,
-          phon: phon || "",
-          exp: translateResult || "",
-          src,
-          status: hasResult ? "" : "failed",
-          tries: hasResult ? 0 : 1,
-        });
-      } catch (e: any) {
-        try {
-          Zotero.debug(`[hover-translate-eudic/selection] syncToLocal local error: ${e?.message || e}`);
-        } catch { /* ignore */ }
-      }
-    } else if (syncMode === "zotero") {
-      try {
-        const { addWordToNote, getNoteTitle } = await import("./zoteroNote");
-        const hasResult = !!(translateResult && translateResult.trim());
-        await addWordToNote({
-          title: getNoteTitle(),
-          word: lemma,
-          phon: phon || "",
-          exp: translateResult || "",
-          src,
-          status: hasResult ? "completed" : "failed",
-          tries: hasResult ? 0 : 1,
-        });
-      } catch (e: any) {
-        try {
-          Zotero.debug(`[hover-translate-eudic/selection] syncToLocal zotero error: ${e?.message || e}`);
-        } catch { /* ignore */ }
-      }
-    }
-  }
-
-  // 加词成功后刷新所有窗口（主窗口 + PDF reader）的生词本面板。
-  // 走 Zotero 原生 Notifier("refresh","itempane")，一次刷新所有窗口。
-  if (ok) {
-    try {
-      const { refreshAllPanels } = await import("./wordbookPanel");
-      refreshAllPanels();
-    } catch { /* ignore */ }
-  }
-
-  // Sync annotation after successful wordbook add (best-effort, never throws).
-  if (ok && annotationCtx) {
-    try {
-      try {
-        (globalThis as any).Zotero?.debug?.(
-          `[hte-ann] selectionButton: wordbook add ok, calling syncWordAnnotation, ` +
-          `attachmentID=${annotationCtx.attachmentID}, ` +
-          `pdfRectsLen=${annotationCtx.pdfRects?.length ?? 0}, ` +
-          `pageIndex=${annotationCtx.pageIndex}, hasReader=${!!annotationCtx.reader}`,
-        );
-      } catch { /* ignore */ }
-      const { syncWordAnnotation } = await import("./annotationSync");
-      void syncWordAnnotation({
-        attachmentID: annotationCtx.attachmentID,
-        word,
-        translation: translateResult || "",
-        reader: annotationCtx.reader,
-        pdfRects: annotationCtx.pdfRects,
-        pageIndex: annotationCtx.pageIndex,
-      });
-    } catch { /* ignore annotation errors */ }
-  } else {
-    try {
-      (globalThis as any).Zotero?.debug?.(
-        `[hte-ann] selectionButton: skip sync (ok=${ok}, hasCtx=${!!annotationCtx})`,
-      );
-    } catch { /* ignore */ }
-  }
-  // 例句原文写入记忆（M2）：词已成功加入词表时记录 ctx 供背诵弹窗背面
-  // 展示「原文」例句。优先用 locate 子系统取完整句子；失败回退单节点逻辑。
-  if (ok) {
-    let finalCtx = contextLine || "";
-    try {
-      const rd = (annotationCtx as any)?.reader;
-      const pg = (annotationCtx as any)?.pageIndex;
-      const rects = (annotationCtx as any)?.pdfRects;
-      if (rd && pg != null && rects?.length) {
-        const { sentenceForWordRect } = await import("../locate/sentence-locator");
-        const iw = getReaderInnerWindow(rd);
-        if (iw) {
-          const s = await sentenceForWordRect(rd as object, iw, pg, rects);
-          if (s) finalCtx = s;
-        }
-      }
-    } catch { /* keep fallback */ }
-    if (finalCtx) {
-      try {
-        const { setWordCtx } = await import("./reciteMemory");
-        // 划词选中的文本即命中词形（可能含变形），记录供精确高亮
-        void setWordCtx(lemma, finalCtx, word);
-      } catch { /* ignore */ }
-    }
-  }
-  return ok;
-}
-
 /** Extract sentence from text around the word at the given offset. */
-function extractSentenceFromText(text: string, wordStart: number, word: string): string {
+function extractSentenceFromText(
+  text: string,
+  wordStart: number,
+  word: string,
+): string {
   let start = 0;
   for (let i = wordStart - 1; i >= 0; i--) {
-    if (".!?\n".includes(text[i])) { start = i + 1; break; }
+    if (".!?\n".includes(text[i])) {
+      start = i + 1;
+      break;
+    }
   }
   let end = text.length;
   for (let i = wordStart + word.length; i < text.length; i++) {
-    if (".!?\n".includes(text[i])) { end = i + 1; break; }
+    if (".!?\n".includes(text[i])) {
+      end = i + 1;
+      break;
+    }
   }
   return text.slice(start, end).trim();
 }
@@ -717,11 +647,17 @@ function findContextFromReaders(
           if (cp?.offsetNode?.nodeType === 3) {
             const text = cp.offsetNode.data || "";
             const wp = wordRangeAtOffset(text, cp.offset);
-            if (wp && wp.word.toLowerCase() === lowerWord && wp.word.length === word.length) {
+            if (
+              wp &&
+              wp.word.toLowerCase() === lowerWord &&
+              wp.word.length === word.length
+            ) {
               return extractSentenceFromText(text, wp.start, word);
             }
           }
-        } catch { /* fall through */ }
+        } catch {
+          /* fall through */
+        }
       }
 
       // --- Fallback: page-based text node scan ---
@@ -746,7 +682,9 @@ function findContextFromReaders(
         }
       }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return "";
 }
 
@@ -780,18 +718,24 @@ async function openAddTermDialog(
     const focused = (Services as any)?.focus?.focusedWindow;
     const topWin = focused?.top || (doc.defaultView as any)?.top;
     if (topWin?.document?.documentElement) mdoc = topWin.document;
-  } catch { /* fall through */ }
+  } catch {
+    /* fall through */
+  }
   if (!mdoc.documentElement) {
     try {
       const mainDoc = (Zotero.getMainWindow() as any)?.document;
       if (mainDoc?.documentElement) mdoc = mainDoc;
-    } catch { /* keep */ }
+    } catch {
+      /* keep */
+    }
   }
   try {
     (globalThis as any).Zotero?.debug?.(
       `[hover-translate-eudic/term] dialog doc: ${mdoc.location?.href || mdoc.URL || "?"} (hasEl=${!!mdoc.documentElement})`,
     );
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   // XHTML namespace 创建（主窗口 document 为 application/xhtml+xml，
   // createElement 会创建无命名空间元素，需用 createElementNS）
   const elx = (tag: string): HTMLElement =>
@@ -805,7 +749,9 @@ async function openAddTermDialog(
   // 亮暗主题自适应。类名与 CSS 见 termDialogStyle.ts。
   try {
     injectTermDialogStyle(mdoc);
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   const overlay = elx("div");
   overlay.className = "hte-term-mask";
@@ -840,22 +786,35 @@ async function openAddTermDialog(
     return input;
   };
 
-  const termInput = mkField(getString("term-add-term"), init.term) as HTMLInputElement;
+  const termInput = mkField(
+    getString("term-add-term"),
+    init.term,
+  ) as HTMLInputElement;
   const abbrInput = mkField(getString("term-add-abbr"), "") as HTMLInputElement;
-  const expInput = mkField(getString("term-add-exp"), init.exp, true) as HTMLTextAreaElement;
+  const expInput = mkField(
+    getString("term-add-exp"),
+    init.exp,
+    true,
+  ) as HTMLTextAreaElement;
 
   // 缩写建议：打开时基于预填术语直接生成并预填（同步，不依赖异步 import）。
   // 缩写已直接预填到缩写输入框（用户可修改/清空），不再渲染额外的「建议缩写：xxx」提示行。
   let lastSuggestion = "";
+  let abbrDirty = false;
+  abbrInput.addEventListener("input", () => {
+    abbrDirty = true;
+  });
   const applySuggestion = (sugg: string) => {
     lastSuggestion = sugg;
-    if (sugg) {
-      abbrInput.value = sugg; // 直接预填，用户可修改 / 清空
+    if (sugg && !abbrDirty) {
+      abbrInput.value = sugg;
     }
   };
   try {
     applySuggestion(suggestAbbr(termInput.value));
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   // 术语全称修改 → 输入暂停 400ms → 重新生成缩写建议并预填
   let suggestTimer: any = null;
@@ -865,22 +824,33 @@ async function openAddTermDialog(
       try {
         const sugg = suggestAbbr(termInput.value);
         if (sugg && sugg !== lastSuggestion) applySuggestion(sugg);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }, 400);
   });
 
   const btnRow = elx("div");
   btnRow.className = "hte-term-btnrow";
   const saveBtn = elx("button");
+  let saving = false;
+  let settled = false;
+  const finish = (value: boolean) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(suggestTimer);
+    overlay.remove();
+    resolve(value);
+  };
   saveBtn.className = "hte-term-save hte-term-btn";
   saveBtn.textContent = getString("term-add-save");
   saveBtn.addEventListener("click", async () => {
-    saveBtn.setAttribute("disabled", "true");
+    if (saving || settled) return;
     const term = termInput.value.trim();
-    if (!term) {
-      saveBtn.removeAttribute("disabled");
-      return;
-    }
+    if (!term) return;
+    saving = true;
+    saveBtn.setAttribute("disabled", "true");
+    cancelBtn.setAttribute("disabled", "true");
     let saved = false;
     try {
       saved = await addTermToTerminology({
@@ -889,42 +859,54 @@ async function openAddTermDialog(
         exp: expInput.value.trim(),
         src: init.src,
       });
-    } catch { /* ignore */ }
-    overlay.remove();
-    // 术语注释同步：开启「加入术语库时同步添加到注释」且注释上下文可用时，
-    // 为划词位置创建注释（+术语库 保存的是译文；标注方式/颜色/标签用术语专用设置）
-    if (saved && init.annotationCtx) {
-      try {
-        if (getPref("enableTerminologyAnnotationSync")) {
-          await syncTermAnnotation({
-            ...init.annotationCtx,
-            word: term,
-            translation: expInput.value.trim(),
-          });
-        }
-      } catch { /* ignore */ }
+    } catch {
+      /* ignore */
     }
-    // 同步刷新侧边栏面板（若开启）
+    if (!saved) {
+      saving = false;
+      saveBtn.removeAttribute("disabled");
+      cancelBtn.removeAttribute("disabled");
+      try {
+        (mdoc.defaultView as any)?.alert?.(
+          "保存术语失败，请检查存储配置后重试。",
+        );
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
+    finish(true);
+    // 注释同步是保存后的 best-effort 工作，不让它阻塞弹窗关闭和成功反馈。
+    if (init.annotationCtx && getPref("enableTerminologyAnnotationSync")) {
+      try {
+        await syncTermAnnotation({
+          ...init.annotationCtx,
+          word: term,
+          translation: expInput.value.trim(),
+        });
+      } catch {
+        /* ignore */
+      }
+    }
     try {
       const { refreshAllPanels } = await import("./wordbookPanel");
       refreshAllPanels();
-    } catch { /* ignore */ }
-    resolve(saved);
+    } catch {
+      /* ignore */
+    }
   });
   const cancelBtn = elx("button");
   cancelBtn.className = "hte-term-cancel hte-term-btn";
   cancelBtn.textContent = getString("term-add-cancel");
   cancelBtn.addEventListener("click", () => {
-    overlay.remove();
-    resolve(false);
+    if (!saving) finish(false);
   });
   btnRow.append(cancelBtn, saveBtn);
   dlg.append(btnRow);
 
   overlay.addEventListener("click", (ev) => {
-    if (ev.target === overlay) {
-      overlay.remove();
-      resolve(false);
+    if (ev.target === overlay && !saving) {
+      finish(false);
     }
   });
   overlay.append(dlg);
@@ -936,16 +918,22 @@ async function openAddTermDialog(
       (globalThis as any).Zotero?.debug?.(
         `[hover-translate-eudic/term] dialog mounted: ${!!root?.contains(overlay)}`,
       );
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   } catch (e) {
     try {
       (globalThis as any).Zotero?.debug?.(
         `[hover-translate-eudic/term] dialog mount error: ${String(e)}`,
       );
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     try {
       mdoc.body?.append(overlay);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
   termInput.focus();
   // 注意：不要调用 termInput.select() —— 会让预填的术语内容自动全选，
@@ -954,6 +942,8 @@ async function openAddTermDialog(
   // 等待保存/取消决定
   let resolveFn: (v: boolean) => void = () => {};
   const resolve = (v: boolean) => resolveFn(v);
-  const promise = new Promise<boolean>((r) => { resolveFn = r; });
+  const promise = new Promise<boolean>((r) => {
+    resolveFn = r;
+  });
   return promise;
 }

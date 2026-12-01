@@ -20,7 +20,7 @@ import {
   type ReciteRating,
   initWordMemory,
   loadMemory,
-  saveMemory,
+  mutateMemory,
   updateStreak,
   localDate,
   addDays,
@@ -36,27 +36,27 @@ import { getPref } from "../utils/prefs";
 // 来源：open-spaced-repetition/fsrs4anki v6.1.1 的 fsrs4anki_scheduler.js
 // 参数含义见 https://github.com/open-spaced-repetition/fsrs4anki/wiki/The-Algorithm
 const W = [
-  0.212,   // w0  初始稳定性 again
-  1.2931,  // w1  初始稳定性 hard
-  2.3065,  // w2  初始稳定性 good
-  8.2956,  // w3  初始稳定性 easy
-  6.4133,  // w4  初始难度基值
-  0.8334,  // w5  初始难度指数
-  3.0194,  // w6  难度增量系数
-  0.001,   // w7  难度均值回归权重
-  1.8722,  // w8  回忆后稳定性增长
-  0.1666,  // w9
-  0.796,   // w10
-  1.4835,  // w11 遗忘后稳定性
-  0.0614,  // w12
-  0.2629,  // w13
-  1.6483,  // w14
-  0.6014,  // w15 hard 惩罚
-  1.8729,  // w16 easy 奖励
-  0.5425,  // w17 短期稳定性指数
-  0.0912,  // w18
-  0.0658,  // w19
-  0.1542,  // w20 DECAY 参数（DECAY = -w20）
+  0.212, // w0  初始稳定性 again
+  1.2931, // w1  初始稳定性 hard
+  2.3065, // w2  初始稳定性 good
+  8.2956, // w3  初始稳定性 easy
+  6.4133, // w4  初始难度基值
+  0.8334, // w5  初始难度指数
+  3.0194, // w6  难度增量系数
+  0.001, // w7  难度均值回归权重
+  1.8722, // w8  回忆后稳定性增长
+  0.1666, // w9
+  0.796, // w10
+  1.4835, // w11 遗忘后稳定性
+  0.0614, // w12
+  0.2629, // w13
+  1.6483, // w14
+  0.6014, // w15 hard 惩罚
+  1.8729, // w16 easy 奖励
+  0.5425, // w17 短期稳定性指数
+  0.0912, // w18
+  0.0658, // w19
+  0.1542, // w20 DECAY 参数（DECAY = -w20）
 ];
 
 // 遗忘曲线参数（FSRS-4.5）：R(t,S) = (1 + FACTOR * t/S)^DECAY
@@ -65,9 +65,15 @@ const FACTOR = Math.pow(0.9, 1 / DECAY) - 1;
 const MAX_INTERVAL = 36500;
 
 type RatingKey = ReciteRating | "easy";
-const RATING_MAP: Record<RatingKey, number> = { again: 1, hard: 2, good: 3, easy: 4 };
+const RATING_MAP: Record<RatingKey, number> = {
+  again: 1,
+  hard: 2,
+  good: 3,
+  easy: 4,
+};
 
-const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+const clamp = (x: number, lo: number, hi: number) =>
+  Math.min(hi, Math.max(lo, x));
 const round2 = (x: number) => Math.round(x * 100) / 100;
 
 /* ------------------------------------------------------------------ */
@@ -82,7 +88,11 @@ export function retrievability(t: number, s: number): number {
 
 /** 初始难度（按评分）。 */
 function initDifficulty(rating: RatingKey): number {
-  return clamp(round2(W[4] - Math.exp(W[5] * (RATING_MAP[rating] - 1)) + 1), 1, 10);
+  return clamp(
+    round2(W[4] - Math.exp(W[5] * (RATING_MAP[rating] - 1)) + 1),
+    1,
+    10,
+  );
 }
 
 /** 初始稳定性（按评分）。 */
@@ -299,7 +309,14 @@ export function buildQueue(
     const key = w.word.toLowerCase();
     const m = memory.words[key];
     if (m && m.state !== "new" && m.due <= today) {
-      reviews.push({ ...w, sentenceSource: source, memory: m, isNew: false, ctx: m.ctx, ctxHit: m.ctxHit });
+      reviews.push({
+        ...w,
+        sentenceSource: source,
+        memory: m,
+        isNew: false,
+        ctx: m.ctx,
+        ctxHit: m.ctxHit,
+      });
     } else if (!m || m.state === "new") {
       news.push({
         ...w,
@@ -343,17 +360,15 @@ export function buildQueue(
 /* ------------------------------------------------------------------ */
 
 /**
- * 根据自评更新单词记忆状态并落盘。
- *  - again：遗忘 → 稳定性骤降、难度+1、回到 learning。
- *  - hard/good：成功 → 稳定性上升、难度微调、进入 review。
- * 返回更新后的 WordMemory（供弹窗内统计）。
+ * 对一份记忆快照应用一次评分。新词直接使用 FSRS 初始状态；只有已经学习过
+ * 的词才执行回忆成功增长 / 遗忘衰减。统计也在同一快照内同步更新。
  */
-export async function grade(
+function applyGrade(
   word: string,
   rating: ReciteRating,
   memory: ReciteMemory,
   prefs: ReturnType<typeof readRecitePrefs>,
-): Promise<WordMemory> {
+): WordMemory {
   const key = word.toLowerCase();
   const m = memory.words[key] ?? initWordMemory();
   memory.words[key] = m;
@@ -367,18 +382,21 @@ export async function grade(
   const elapsed = daysSince(m.lastReview);
   const r = m.state === "new" ? 0 : retrievability(elapsed, m.s);
 
-  if (rating === "again") {
-    const sBase = m.state === "new" ? initStability("again") : m.s || 1;
-    m.s = nextForgetStability(m.d, sBase, r);
+  if (m.state === "new") {
+    // FSRS 新卡直接采用该评分的初始 S/D，不能在初始 S 上再做一次复习增长，
+    // 否则新词第一次点“认识”就会获得远超默认值的间隔。
+    m.s = initStability(rating);
+    m.d = initDifficulty(rating);
+    m.state = rating === "again" ? "learning" : "review";
+    if (rating === "again") m.lapses += 1;
+  } else if (rating === "again") {
+    m.s = nextForgetStability(m.d, m.s || 1, r);
     m.d = nextDifficulty(m.d, "again");
     m.state = "learning";
     m.lapses += 1;
   } else {
-    // 首次成功：用该评分的初始稳定性/难度；之后按 FSRS 增长
-    const sBase = m.state === "new" ? initStability(rating) : m.s || 1;
-    const dBase = m.state === "new" ? initDifficulty(rating) : m.d;
-    m.s = nextRecallStability(dBase, sBase, r, rating);
-    m.d = nextDifficulty(dBase, rating);
+    m.s = nextRecallStability(m.d, m.s || 1, r, rating);
+    m.d = nextDifficulty(m.d, rating);
     m.state = "review";
   }
 
@@ -396,14 +414,36 @@ export async function grade(
   // 今日评分统计（跨会话去重：同词今天重评先撤销旧评分，再计入新评分）
   const ts = memory.stats.todayScores ?? { good: 0, hard: 0, again: 0 };
   memory.stats.todayScores = ts;
-  if (!isFirstToday && prevRating && prevRating !== rating && ts[prevRating] > 0) {
+  if (
+    !isFirstToday &&
+    prevRating &&
+    prevRating !== rating &&
+    ts[prevRating] > 0
+  ) {
     ts[prevRating] -= 1;
   }
   if (isFirstToday || prevRating !== rating) {
     ts[rating] = (ts[rating] || 0) + 1;
   }
-  await saveMemory(memory);
   return m;
+}
+
+/**
+ * 根据自评更新单词记忆并串行落盘。弹窗持有的对象立即更新以保持 UI 响应；
+ * 写盘时在最新磁盘快照上重放同一评分，避免覆盖并发的例句或删除操作。
+ */
+export async function grade(
+  word: string,
+  rating: ReciteRating,
+  memory: ReciteMemory,
+  prefs: ReturnType<typeof readRecitePrefs>,
+): Promise<WordMemory> {
+  const updated = applyGrade(word, rating, memory, prefs);
+  await mutateMemory((latest) => {
+    applyGrade(word, rating, latest, prefs);
+    return true;
+  });
+  return updated;
 }
 
 /** 便捷：加载记忆（供弹窗/按钮复用）。 */

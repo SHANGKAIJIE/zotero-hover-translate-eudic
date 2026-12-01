@@ -17,13 +17,20 @@ import { MaimemoClient, createMaimemoClientFromPrefs } from "./maimemo";
 import { ShanbayClient, createShanbayClientFromPrefs } from "./shanbay";
 import { exportWordbook, exportWordEntries } from "./eudicExport";
 import { getWords as getLocalWords } from "./localWordbook";
-import { getWordsFromNote, openNoteForEditing, listNotes, createNoteWordbook, renameNoteWordbook, deleteNoteWordbook, getNoteTitle } from "./zoteroNote";
+import {
+  getWordsFromNote,
+  openNoteForEditing,
+  listNotes,
+  createNoteWordbook,
+  renameNoteWordbook,
+  deleteNoteWordbook,
+  getNoteTitle,
+} from "./zoteroNote";
 import { parseKeybinding } from "./addWordShortcut";
 import { FilePickerHelper } from "zotero-plugin-toolkit";
 
 const ref = config.addonRef;
-const $ = (id: string, win: Window) =>
-  win.document.getElementById(id) as any;
+const $ = (id: string, win: Window) => win.document.getElementById(id) as any;
 
 const DEFAULTS: Record<string, any> = {
   enableHoverTranslate: true,
@@ -116,12 +123,21 @@ const DEFAULTS: Record<string, any> = {
  */
 function initPrefTabs(win: Window): void {
   const doc = win.document;
-  const tabBar = doc.querySelector(`#${ref}-pref-tab-bar`) as HTMLElement | null;
+  const tabBar = doc.querySelector(
+    `#${ref}-pref-tab-bar`,
+  ) as HTMLElement | null;
   if (!tabBar) return;
   // 限定在本插件的 tab bar 内查找按钮、在 tab bar 父容器内查找面板，
   // 进一步避免选中其他插件的同名元素。
   const scopeRoot = (tabBar.parentElement || doc) as ParentNode;
-  const VALID_TABS = ["basic", "eudic", "terminology", "panel", "annotation", "export"];
+  const VALID_TABS = [
+    "basic",
+    "eudic",
+    "terminology",
+    "panel",
+    "annotation",
+    "export",
+  ];
   const switchTab = (tabId: string) => {
     // 记忆当前 tab，下次打开设置面板恢复
     if (VALID_TABS.includes(tabId)) {
@@ -193,7 +209,9 @@ export async function registerPrefsScripts(win: Window) {
     if ((getPref("reciteRemind" as any) as string) === "daily") {
       setPref("reciteRemind", "none");
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   updateAutoSpeakState(win);
   updateSentenceBoxState(win);
   bindPrefEvents(win);
@@ -230,15 +248,16 @@ function initColorPicker(win: Window) {
   // Parse the saved rgba string and populate all inputs.
   const syncFromPref = () => {
     const rgba = String(getPref("highlightColor") || "");
-    const m = rgba.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\)/);
+    const m = rgba.match(
+      /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\)/,
+    );
     if (m) {
-      const r = parseInt(m[1]), g = parseInt(m[2]), b = parseInt(m[3]);
+      const r = parseInt(m[1]),
+        g = parseInt(m[2]),
+        b = parseInt(m[3]);
       const a = m[4] !== undefined ? Math.round(parseFloat(m[4]) * 100) : 45;
       const hex =
-        "#" +
-        [r, g, b]
-          .map((n) => n.toString(16).padStart(2, "0"))
-          .join("");
+        "#" + [r, g, b].map((n) => n.toString(16).padStart(2, "0")).join("");
       picker.value = hex;
       if (hexInput) hexInput.value = hex;
       if (aInput) aInput.value = a;
@@ -250,9 +269,7 @@ function initColorPicker(win: Window) {
   const syncToPref = () => {
     const hexRaw = String(hexInput?.value || "").trim();
     const hexMatch = hexRaw.match(/^#?([0-9a-fA-F]{6})$/);
-    const hex = hexMatch
-      ? "#" + hexMatch[1].toLowerCase()
-      : "#ffe949";
+    const hex = hexMatch ? "#" + hexMatch[1].toLowerCase() : "#ffe949";
     const r = parseInt(hex.slice(1, 3), 16);
     const g = parseInt(hex.slice(3, 5), 16);
     const b = parseInt(hex.slice(5, 7), 16);
@@ -301,9 +318,7 @@ function initAnnotationColorPicker(win: Window) {
   const syncToPref = () => {
     const hexRaw = String(hexInput?.value || "").trim();
     const hexMatch = hexRaw.match(/^#?([0-9a-fA-F]{6})$/);
-    const hex = hexMatch
-      ? "#" + hexMatch[1].toLowerCase()
-      : "#ffd400";
+    const hex = hexMatch ? "#" + hexMatch[1].toLowerCase() : "#ffd400";
     setPref("annotationColor", hex);
     picker.value = hex;
     if (hexInput && hexInput.value !== hex) hexInput.value = hex;
@@ -337,9 +352,7 @@ function initTerminologyColorPicker(win: Window) {
   const syncToPref = () => {
     const hexRaw = String(hexInput?.value || "").trim();
     const hexMatch = hexRaw.match(/^#?([0-9a-fA-F]{6})$/);
-    const hex = hexMatch
-      ? "#" + hexMatch[1].toLowerCase()
-      : "#ffd400";
+    const hex = hexMatch ? "#" + hexMatch[1].toLowerCase() : "#ffd400";
     setPref("terminologyColor", hex);
     picker.value = hex;
     if (hexInput && hexInput.value !== hex) hexInput.value = hex;
@@ -430,7 +443,8 @@ function updateTokenVisibility(win: Window) {
   const shanbayHint = $(`${ref}-shanbayExportHint`, win);
   if (shanbayHint) shanbayHint.hidden = platform !== "shanbay";
   const lemmaModeBox = $(`${ref}-lemmaModeBox`, win);
-  if (lemmaModeBox) lemmaModeBox.hidden = platform === "maimemo" || platform === "shanbay";
+  if (lemmaModeBox)
+    lemmaModeBox.hidden = platform === "maimemo" || platform === "shanbay";
   const localPathBox = $(`${ref}-localSavePathBox`, win);
   if (localPathBox) localPathBox.hidden = platform !== "local";
   const categoryRow = $(`${ref}-categoryRow`, win);
@@ -438,7 +452,8 @@ function updateTokenVisibility(win: Window) {
 
   // 同步至本地：仅当平台为欧路/扇贝/墨墨（云端平台）时显示
   const syncToLocalBox = $(`${ref}-syncToLocalBox`, win);
-  if (syncToLocalBox) syncToLocalBox.hidden = platform === "local" || platform === "zotero";
+  if (syncToLocalBox)
+    syncToLocalBox.hidden = platform === "local" || platform === "zotero";
   updateSyncToLocalState(win);
 
   // Zotero 笔记平台 UI：
@@ -457,7 +472,9 @@ function updateTokenVisibility(win: Window) {
       try {
         catMenulist.value = "生词本";
         catMenulist.label = "生词本";
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
   }
   const refreshBtn = $(`${ref}-refreshCategoryBtn`, win);
@@ -562,7 +579,8 @@ function updateHideNoteIconState(win: Window) {
   // 用 String() 兼容历史遗留的字符串值）
   const notesMl = $(`zotero-prefpane-${ref}-hideNoteIconNotes`, win) as any;
   if (notesMl) {
-    const v = String(getPref("hideNoteIconNotes")) === "true" ? "true" : "false";
+    const v =
+      String(getPref("hideNoteIconNotes")) === "true" ? "true" : "false";
     if (notesMl.value !== v) {
       notesMl.value = v;
     }
@@ -592,7 +610,8 @@ function updateAnnotationTranslatePositionState(win: Window) {
     const showWordPosRow = showComment;
     const showCommentSepRow = showComment && wordPosition === "comment";
     const showSeparatorInput = sepMode === "separator";
-    const q = (id: string) => $(`zotero-prefpane-${ref}-${id}${suf}`, win) as any;
+    const q = (id: string) =>
+      $(`zotero-prefpane-${ref}-${id}${suf}`, win) as any;
 
     // 1. 翻译保存顺序 row (only when position=body)
     const orderMl = q("annotationTranslatePositionInBody");
@@ -602,7 +621,8 @@ function updateAnnotationTranslatePositionState(win: Window) {
 
     // 2. 分隔方式 (body) row (only when position=body)
     const bodySepModeMl = q("annotationSeparatorModeBody");
-    const bodySepHbox = bodySepModeMl?.closest?.("hbox") || bodySepModeMl?.parentElement;
+    const bodySepHbox =
+      bodySepModeMl?.closest?.("hbox") || bodySepModeMl?.parentElement;
     if (bodySepHbox) bodySepHbox.hidden = !showBody;
     if (bodySepModeMl) bodySepModeMl.disabled = !showBody;
     const bodySepInput = q("annotationSeparatorBody");
@@ -613,13 +633,15 @@ function updateAnnotationTranslatePositionState(win: Window) {
 
     // 3. 原文保存位置 row (only when position=comment)
     const wordPosMl = q("annotationWordPosition");
-    const wordPosHbox = wordPosMl?.closest?.("hbox") || wordPosMl?.parentElement;
+    const wordPosHbox =
+      wordPosMl?.closest?.("hbox") || wordPosMl?.parentElement;
     if (wordPosHbox) wordPosHbox.hidden = !showWordPosRow;
     if (wordPosMl) wordPosMl.disabled = !showWordPosRow;
 
     // 4. 分隔方式 (comment) row (only when position=comment && wordPosition=comment)
     const commentSepModeMl = q("annotationSeparatorModeComment");
-    const commentSepHbox = commentSepModeMl?.closest?.("hbox") || commentSepModeMl?.parentElement;
+    const commentSepHbox =
+      commentSepModeMl?.closest?.("hbox") || commentSepModeMl?.parentElement;
     if (commentSepHbox) commentSepHbox.hidden = !showCommentSepRow;
     if (commentSepModeMl) commentSepModeMl.disabled = !showCommentSepRow;
     const commentSepInput = q("annotationSeparatorComment");
@@ -629,8 +651,10 @@ function updateAnnotationTranslatePositionState(win: Window) {
     }
 
     // 5. Sync the two separator menulists within this group
-    if (bodySepModeMl && bodySepModeMl.value !== sepMode) bodySepModeMl.value = sepMode;
-    if (commentSepModeMl && commentSepModeMl.value !== sepMode) commentSepModeMl.value = sepMode;
+    if (bodySepModeMl && bodySepModeMl.value !== sepMode)
+      bodySepModeMl.value = sepMode;
+    if (commentSepModeMl && commentSepModeMl.value !== sepMode)
+      commentSepModeMl.value = sepMode;
 
     // 6. Sync translate position / word position menulists from pref
     const posMl = q("annotationTranslatePosition");
@@ -688,7 +712,9 @@ function updateAutoSpeakState(win: Window) {
 
 function updateSentenceBoxState(win: Window) {
   const show = getPref("reciteShowSentence" as any) as boolean;
-  const autoSpeakSentence = getPref("reciteAutoSpeakSentence" as any) as boolean;
+  const autoSpeakSentence = getPref(
+    "reciteAutoSpeakSentence" as any,
+  ) as boolean;
   // 例句自动发音、例句来源、词典例句：随「显示例句」显隐
   const autoSpeak = $(`zotero-prefpane-${ref}-reciteAutoSpeakSentence`, win);
   if (autoSpeak) autoSpeak.hidden = !show;
@@ -697,7 +723,8 @@ function updateSentenceBoxState(win: Window) {
   // 词典例句：仅「显示例句」且「例句来源=词典」时显示
   const dictRow = $(`zotero-prefpane-${ref}-reciteDictSourceRow`, win);
   if (dictRow) {
-    dictRow.hidden = !show || (getPref("reciteSentenceSource" as any) as string) !== "dict";
+    dictRow.hidden =
+      !show || (getPref("reciteSentenceSource" as any) as string) !== "dict";
   }
   // 例句发音速度：仅「显示例句」且「例句自动发音」勾选时显示
   const rateRow = $(`zotero-prefpane-${ref}-reciteSentenceSpeakRateRow`, win);
@@ -718,7 +745,10 @@ function bindPrefEvents(win: Window) {
   });
 
   // reciteAutoSpeakSentence -> toggle 例句发音速度行
-  const autoSpeakSentence = $(`zotero-prefpane-${ref}-reciteAutoSpeakSentence`, win);
+  const autoSpeakSentence = $(
+    `zotero-prefpane-${ref}-reciteAutoSpeakSentence`,
+    win,
+  );
   autoSpeakSentence?.addEventListener("command", () => {
     setTimeout(() => updateSentenceBoxState(win), 0);
   });
@@ -781,12 +811,14 @@ function bindPrefEvents(win: Window) {
     chooseTermBtn.addEventListener("command", async () => {
       try {
         const titleStr =
-          (getString("pref-local-chooseDir-label") as string) ||
-          "选择存储目录";
+          (getString("pref-local-chooseDir-label") as string) || "选择存储目录";
         const f = await new FilePickerHelper(titleStr, "folder").open();
         if (f) {
           setPref("terminologyLocalSavePath", f);
-          const input = $(`zotero-prefpane-${ref}-terminologyLocalSavePath`, win) as any;
+          const input = $(
+            `zotero-prefpane-${ref}-terminologyLocalSavePath`,
+            win,
+          ) as any;
           if (input) input.value = f;
         }
       } catch {
@@ -803,7 +835,9 @@ function bindPrefEvents(win: Window) {
         try {
           const { openTerminologyNote } = await import("./terminology");
           await openTerminologyNote();
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       })();
     });
   }
@@ -815,8 +849,7 @@ function bindPrefEvents(win: Window) {
     chooseSyncLocalBtn.addEventListener("command", async () => {
       try {
         const titleStr =
-          (getString("pref-local-chooseDir-label") as string) ||
-          "选择存储目录";
+          (getString("pref-local-chooseDir-label") as string) || "选择存储目录";
         const f = await new FilePickerHelper(titleStr, "folder").open();
         if (f) {
           setPref("localSavePath", f);
@@ -837,9 +870,12 @@ function bindPrefEvents(win: Window) {
     editSyncNoteBtn.addEventListener("command", () => {
       void (async () => {
         try {
-          const { openNoteForEditing, getNoteTitle } = await import("./zoteroNote");
+          const { openNoteForEditing, getNoteTitle } =
+            await import("./zoteroNote");
           await openNoteForEditing(getNoteTitle());
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       })();
     });
   }
@@ -857,7 +893,10 @@ function bindPrefEvents(win: Window) {
   });
 
   // enableTerminologyAnnotationSync -> toggle term annotation config box
-  const enableTermSync = $(`zotero-prefpane-${ref}-enableTerminologyAnnotationSync`, win);
+  const enableTermSync = $(
+    `zotero-prefpane-${ref}-enableTerminologyAnnotationSync`,
+    win,
+  );
   enableTermSync?.addEventListener("command", () => {
     setTimeout(() => updateAnnotationBoxState(win), 0);
   });
@@ -865,13 +904,19 @@ function bindPrefEvents(win: Window) {
   // annotationTranslatePosition -> toggle sub-rows（生词/术语两套下拉共用 pref，
   // 任一改变都刷新两套子行的显示状态）
   for (const suf of ["", "Term"]) {
-    const annoPos = $(`zotero-prefpane-${ref}-annotationTranslatePosition${suf}`, win);
+    const annoPos = $(
+      `zotero-prefpane-${ref}-annotationTranslatePosition${suf}`,
+      win,
+    );
     annoPos?.addEventListener("command", () => {
       setTimeout(() => updateAnnotationTranslatePositionState(win), 0);
     });
 
     // annotationWordPosition -> toggle "分隔方式(comment)" row
-    const wordPos = $(`zotero-prefpane-${ref}-annotationWordPosition${suf}`, win);
+    const wordPos = $(
+      `zotero-prefpane-${ref}-annotationWordPosition${suf}`,
+      win,
+    );
     wordPos?.addEventListener("command", () => {
       setTimeout(() => updateAnnotationTranslatePositionState(win), 0);
     });
@@ -891,7 +936,10 @@ function bindPrefEvents(win: Window) {
 
   // hideNoteIconNotes -> 显式写入 boolean pref（menulist 自动绑定会把 boolean
   // 写成字符串，导致 !!getPref() 恒为 true，独立便签开关失效）
-  const hideNoteIconNotes = $(`zotero-prefpane-${ref}-hideNoteIconNotes`, win) as any;
+  const hideNoteIconNotes = $(
+    `zotero-prefpane-${ref}-hideNoteIconNotes`,
+    win,
+  ) as any;
   hideNoteIconNotes?.addEventListener("command", () => {
     setPref("hideNoteIconNotes", hideNoteIconNotes.value === "true");
   });
@@ -962,8 +1010,7 @@ function bindPrefEvents(win: Window) {
     chooseLocalBtn.addEventListener("command", async () => {
       try {
         const titleStr =
-          (getString("pref-local-chooseDir-label") as string) ||
-          "选择存储目录";
+          (getString("pref-local-chooseDir-label") as string) || "选择存储目录";
         const f = await new FilePickerHelper(titleStr, "folder").open();
         if (f) {
           setPref("localSavePath", f);
@@ -1009,7 +1056,10 @@ function bindPrefEvents(win: Window) {
   // refresh category button (use command only — click fires twice in XUL)
   const refreshBtn = $(`${ref}-refreshCategoryBtn`, win);
   if (refreshBtn) {
-    refreshBtn.addEventListener("command", () => void refreshCategories(win, false));
+    refreshBtn.addEventListener(
+      "command",
+      () => void refreshCategories(win, false),
+    );
   }
 
   // help link & apply-token link — text-link class doesn't auto-open in Zotero 7+, need explicit handlers
@@ -1057,7 +1107,10 @@ function bindPrefEvents(win: Window) {
       try {
         Zotero.launchURL("https://open.maimemo.com/open/api/v1/tokens/openapi");
       } catch {
-        win.open("https://open.maimemo.com/open/api/v1/tokens/openapi", "_blank");
+        win.open(
+          "https://open.maimemo.com/open/api/v1/tokens/openapi",
+          "_blank",
+        );
       }
     });
   }
@@ -1105,18 +1158,42 @@ function bindPrefEvents(win: Window) {
     editNoteBtn.addEventListener("command", () => {
       const title = getNoteTitle();
       void openNoteForEditing(title).then((opened) => {
-        if (!opened) win.alert("未找到或无法打开笔记，请先添加一个单词以创建笔记");
+        if (!opened)
+          win.alert("未找到或无法打开笔记，请先添加一个单词以创建笔记");
       });
     });
   }
   // 加词快捷键输入框：聚焦即录（点击后直接按单字母/组合键即可识别）。
-  bindShortcutInputCapture(win, `zotero-prefpane-${ref}-addWordShortcut`, "addWordShortcut");
+  bindShortcutInputCapture(
+    win,
+    `zotero-prefpane-${ref}-addWordShortcut`,
+    "addWordShortcut",
+  );
   // 发音快捷键输入框：与加词快捷键互斥（重复时提醒并拒绝保存）。
-  bindShortcutInputCapture(win, `zotero-prefpane-${ref}-pronunciationShortcut`, "pronunciationShortcut");
+  bindShortcutInputCapture(
+    win,
+    `zotero-prefpane-${ref}-pronunciationShortcut`,
+    "pronunciationShortcut",
+  );
   // export button
   const exportBtn = $(`${ref}-exportBtn`, win);
   if (exportBtn) {
-    exportBtn.addEventListener("command", () => void handleExport(win));
+    exportBtn.addEventListener("command", async () => {
+      if (exportBtn.disabled) return;
+      exportBtn.disabled = true;
+      try {
+        await handleExport(win);
+      } catch (e: any) {
+        // 各平台分支通常已自行提示；这里兜底，保证异常不会留下未处理拒绝。
+        try {
+          win.alert(`导出失败：${e?.message || "未知错误"}`);
+        } catch {
+          /* ignore */
+        }
+      } finally {
+        exportBtn.disabled = false;
+      }
+    });
   }
 }
 
@@ -1133,7 +1210,11 @@ const SHORTCUT_MODIFIER_KEYS = new Set(["Control", "Alt", "Shift", "Meta"]);
  * @param prefName 目标 pref 键（"addWordShortcut" 或 "pronunciationShortcut"）。
  *   保存前做互斥检测：与另一个快捷键 pref 相同时拒绝保存并提醒（两边都有检测）。
  */
-function bindShortcutInputCapture(win: Window, inputId: string, prefName: string) {
+function bindShortcutInputCapture(
+  win: Window,
+  inputId: string,
+  prefName: string,
+) {
   const input = $(inputId, win) as any;
   if (!input) return;
 
@@ -1167,15 +1248,19 @@ function bindShortcutInputCapture(win: Window, inputId: string, prefName: string
     parts.push(kb.key.length === 1 ? kb.key.toUpperCase() : kb.key);
     const normalized = parts.join("+");
     // 互斥检测：发音快捷键与加词快捷键不能相同（任一方设置时都检查另一方）。
-    const otherPref = prefName === "addWordShortcut"
-      ? "pronunciationShortcut"
-      : "addWordShortcut";
+    const otherPref =
+      prefName === "addWordShortcut"
+        ? "pronunciationShortcut"
+        : "addWordShortcut";
     const otherVal = ((getPref(otherPref as any) as string) || "").trim();
     if (normalized && otherVal && normalized === otherVal) {
-      const otherLabel = prefName === "addWordShortcut" ? "发音快捷键" : "加词快捷键";
+      const otherLabel =
+        prefName === "addWordShortcut" ? "发音快捷键" : "加词快捷键";
       try {
         win.alert(`快捷键与${otherLabel}相同，请更换`);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       input.value = (getPref(prefName as any) as string) || ""; // 恢复原值
       return;
     }
@@ -1250,10 +1335,13 @@ async function handleExport(win: Window) {
     const formatEl = $(`${ref}-exportFormat`, win) as any;
     const format: string = formatEl?.value || "csv";
     const autoReveal = getPref("exportAutoReveal") as boolean;
-    const savePath = (getPref("exportSavePath") as string || "").trim();
+    const savePath = ((getPref("exportSavePath") as string) || "").trim();
 
     const extMap: Record<string, string> = {
-      csv: "csv", tsv: "tsv", txt: "txt", json: "json",
+      csv: "csv",
+      tsv: "tsv",
+      txt: "txt",
+      json: "json",
     };
     const ext = extMap[format] || "csv";
 
@@ -1261,8 +1349,9 @@ async function handleExport(win: Window) {
     if (savePath) {
       try {
         const nsIFile = (Components as any).interfaces.nsIFile;
-        const file = (Components as any).classes["@mozilla.org/file/local;1"]
-          .createInstance(nsIFile);
+        const file = (Components as any).classes[
+          "@mozilla.org/file/local;1"
+        ].createInstance(nsIFile);
         file.initWithPath(savePath);
         if (file.exists() && !file.isDirectory()) {
           const parent = file.parent;
@@ -1272,12 +1361,17 @@ async function handleExport(win: Window) {
           }
         } else {
           if (!file.exists()) {
-            file.create((Components as any).interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+            file.create(
+              (Components as any).interfaces.nsIFile.DIRECTORY_TYPE,
+              0o755,
+            );
           }
           file.append(`${getExportBaseName()}.${ext}`);
           outFile = file;
         }
-      } catch { /* fall through */ }
+      } catch {
+        /* fall through */
+      }
     }
 
     try {
@@ -1304,10 +1398,13 @@ async function handleExport(win: Window) {
     const formatEl = $(`${ref}-exportFormat`, win) as any;
     const format: string = formatEl?.value || "csv";
     const autoReveal = getPref("exportAutoReveal") as boolean;
-    const savePath = (getPref("exportSavePath") as string || "").trim();
+    const savePath = ((getPref("exportSavePath") as string) || "").trim();
 
     const extMap: Record<string, string> = {
-      csv: "csv", tsv: "tsv", txt: "txt", json: "json",
+      csv: "csv",
+      tsv: "tsv",
+      txt: "txt",
+      json: "json",
     };
     const ext = extMap[format] || "csv";
 
@@ -1315,8 +1412,9 @@ async function handleExport(win: Window) {
     if (savePath) {
       try {
         const nsIFile = (Components as any).interfaces.nsIFile;
-        const file = (Components as any).classes["@mozilla.org/file/local;1"]
-          .createInstance(nsIFile);
+        const file = (Components as any).classes[
+          "@mozilla.org/file/local;1"
+        ].createInstance(nsIFile);
         file.initWithPath(savePath);
         if (file.exists() && !file.isDirectory()) {
           const parent = file.parent;
@@ -1326,12 +1424,17 @@ async function handleExport(win: Window) {
           }
         } else {
           if (!file.exists()) {
-            file.create((Components as any).interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+            file.create(
+              (Components as any).interfaces.nsIFile.DIRECTORY_TYPE,
+              0o755,
+            );
           }
           file.append(`${getExportBaseName()}.${ext}`);
           outFile = file;
         }
-      } catch { /* fall through */ }
+      } catch {
+        /* fall through */
+      }
     }
 
     try {
@@ -1381,10 +1484,13 @@ async function handleExport(win: Window) {
   const formatEl = $(`${ref}-exportFormat`, win) as any;
   const format: string = formatEl?.value || "csv";
   const autoReveal = getPref("exportAutoReveal") as boolean;
-  const savePath = (getPref("exportSavePath") as string || "").trim();
+  const savePath = ((getPref("exportSavePath") as string) || "").trim();
 
   const extMap: Record<string, string> = {
-    csv: "csv", tsv: "tsv", txt: "txt", json: "json",
+    csv: "csv",
+    tsv: "tsv",
+    txt: "txt",
+    json: "json",
   };
   const ext = extMap[format] || "csv";
 
@@ -1393,8 +1499,9 @@ async function handleExport(win: Window) {
   if (savePath) {
     try {
       const nsIFile = (Components as any).interfaces.nsIFile;
-      const file = (Components as any).classes["@mozilla.org/file/local;1"]
-        .createInstance(nsIFile);
+      const file = (Components as any).classes[
+        "@mozilla.org/file/local;1"
+      ].createInstance(nsIFile);
       file.initWithPath(savePath);
       if (file.exists() && !file.isDirectory()) {
         const parent = file.parent;
@@ -1404,7 +1511,10 @@ async function handleExport(win: Window) {
         }
       } else {
         if (!file.exists()) {
-          file.create((Components as any).interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+          file.create(
+            (Components as any).interfaces.nsIFile.DIRECTORY_TYPE,
+            0o755,
+          );
         }
         file.append(`${getExportBaseName()}.${ext}`);
         outFile = file;
@@ -1461,9 +1571,12 @@ async function handleExportTerminology(win: Window) {
   const formatEl = $(`${ref}-exportFormat`, win) as any;
   const format: string = formatEl?.value || "csv";
   const autoReveal = getPref("exportAutoReveal") as boolean;
-  const savePath = (getPref("exportSavePath") as string || "").trim();
+  const savePath = ((getPref("exportSavePath") as string) || "").trim();
   const extMap: Record<string, string> = {
-    csv: "csv", tsv: "tsv", txt: "txt", json: "json",
+    csv: "csv",
+    tsv: "tsv",
+    txt: "txt",
+    json: "json",
   };
   const ext = extMap[format] || "csv";
 
@@ -1471,8 +1584,9 @@ async function handleExportTerminology(win: Window) {
   if (savePath) {
     try {
       const nsIFile = (Components as any).interfaces.nsIFile;
-      const file = (Components as any).classes["@mozilla.org/file/local;1"]
-        .createInstance(nsIFile);
+      const file = (Components as any).classes[
+        "@mozilla.org/file/local;1"
+      ].createInstance(nsIFile);
       file.initWithPath(savePath);
       if (file.exists() && !file.isDirectory()) {
         const parent = file.parent;
@@ -1484,12 +1598,17 @@ async function handleExportTerminology(win: Window) {
         }
       } else {
         if (!file.exists()) {
-          file.create((Components as any).interfaces.nsIFile.DIRECTORY_TYPE, 0o755);
+          file.create(
+            (Components as any).interfaces.nsIFile.DIRECTORY_TYPE,
+            0o755,
+          );
         }
         file.append(`terminology-export.${ext}`);
         outFile = file;
       }
-    } catch { /* fall through */ }
+    } catch {
+      /* fall through */
+    }
   }
 
   try {
@@ -1524,6 +1643,28 @@ async function handleExportTerminology(win: Window) {
 /** Open a dialog to list/add/rename/delete wordbooks. */
 async function handleEditWordbooks(win: Window) {
   const platform = getPref("wordbookPlatform") as string;
+  const openEditor = (
+    _url: string,
+    _name: string,
+    _features: string,
+    args: unknown,
+  ) => {
+    const dlg = (Zotero.getMainWindow() as any).openDialog(
+      "chrome://hovertranslateeudic/content/edit-wordbook-dialog.xhtml",
+      "edit-wordbook",
+      "centerscreen,resizable,width=520,height=400",
+      args,
+    );
+    // 对话框是独立窗口，不在主窗口 DOM 中；监听其 unload 才能可靠在关闭后刷新。
+    dlg?.addEventListener?.(
+      "unload",
+      () => {
+        void refreshCategories(win, true);
+      },
+      { once: true },
+    );
+    return dlg;
+  };
 
   if (platform === "maimemo") {
     const token = getPref("maimemoToken") as string;
@@ -1535,18 +1676,29 @@ async function handleEditWordbooks(win: Window) {
     const api = {
       getCategories: async () => {
         const cats = await client.getCategories();
-        return cats.map(c => ({ id: c.id, name: c.name, language: c.language }));
+        return cats.map((c) => ({
+          id: c.id,
+          name: c.name,
+          language: c.language,
+        }));
       },
-      createCategory: async (name: string) => { await client.createCategory(name); },
-      renameCategory: async (id: string, currentName: string, newName: string) => {
+      createCategory: async (name: string) => {
+        await client.createCategory(name);
+      },
+      renameCategory: async (
+        id: string,
+        currentName: string,
+        newName: string,
+      ) => {
         await client.renameCategory(id, currentName, newName);
       },
-      deleteCategory: async (id: string, name: string) => { await client.deleteCategory(id, name); },
+      deleteCategory: async (id: string, name: string) => {
+        await client.deleteCategory(id, name);
+      },
     };
     const args = { api, categories: [] };
-    const mainWin = Zotero.getMainWindow() as any;
     try {
-      mainWin.openDialog(
+      openEditor(
         "chrome://hovertranslateeudic/content/edit-wordbook-dialog.xhtml",
         "edit-wordbook",
         "centerscreen,resizable,width=520,height=400",
@@ -1565,19 +1717,25 @@ async function handleEditWordbooks(win: Window) {
         return notes.map((n) => ({ id: n.id, name: n.name, language: "note" }));
       },
       createCategory: async (name: string) => {
-        await createNoteWordbook(name);
+        if (!(await createNoteWordbook(name))) throw new Error("创建笔记失败");
       },
-      renameCategory: async (id: string, currentName: string, newName: string) => {
-        await renameNoteWordbook(id, currentName, newName);
+      renameCategory: async (
+        id: string,
+        currentName: string,
+        newName: string,
+      ) => {
+        if (!(await renameNoteWordbook(id, currentName, newName))) {
+          throw new Error("重命名笔记失败");
+        }
       },
       deleteCategory: async (id: string, name: string) => {
-        await deleteNoteWordbook(id, name);
+        if (!(await deleteNoteWordbook(id, name)))
+          throw new Error("删除笔记失败");
       },
     };
     const args = { api, categories: [] };
-    const mainWin = Zotero.getMainWindow() as any;
     try {
-      mainWin.openDialog(
+      openEditor(
         "chrome://hovertranslateeudic/content/edit-wordbook-dialog.xhtml",
         "edit-wordbook",
         "centerscreen,resizable,width=520,height=400",
@@ -1608,18 +1766,29 @@ async function handleEditWordbooks(win: Window) {
     const api = {
       getCategories: async () => {
         const cats = await client.getCategories();
-        return cats.map(c => ({ id: c.id, name: c.name, language: c.language }));
+        return cats.map((c) => ({
+          id: c.id,
+          name: c.name,
+          language: c.language,
+        }));
       },
-      createCategory: async (name: string) => { await client.createCategory(name); },
-      renameCategory: async (id: string, currentName: string, newName: string) => {
+      createCategory: async (name: string) => {
+        await client.createCategory(name);
+      },
+      renameCategory: async (
+        id: string,
+        currentName: string,
+        newName: string,
+      ) => {
         await client.renameCategory(id, currentName, newName);
       },
-      deleteCategory: async (id: string, name: string) => { await client.deleteCategory(id, name); },
+      deleteCategory: async (id: string, name: string) => {
+        await client.deleteCategory(id, name);
+      },
     };
     const args = { api, categories };
-    const mainWin = Zotero.getMainWindow() as any;
     try {
-      mainWin.openDialog(
+      openEditor(
         "chrome://hovertranslateeudic/content/edit-wordbook-dialog.xhtml",
         "edit-wordbook",
         "centerscreen,resizable,width=520,height=400",
@@ -1629,35 +1798,27 @@ async function handleEditWordbooks(win: Window) {
       win.alert("无法打开编辑窗口，请确认插件已正确安装。");
     }
   }
-
-  // After the dialog closes, refresh the category list in the preferences.
-  const checkClosed = () => {
-    const existing = (Zotero.getMainWindow() as any).document?.getElementById?.("hovertranslateeudic-editWordbookDialog");
-    if (!existing) {
-      void refreshCategories(win, true);
-    } else {
-      win.setTimeout(checkClosed, 500);
-    }
-  };
-  win.setTimeout(checkClosed, 500);
 }
 
 /* ----------------------------- category refresh ----------------------------- */
 
-let refreshInProgress = false;
+let refreshGeneration = 0;
 
 async function refreshCategories(win: Window, silent: boolean) {
-  if (refreshInProgress) {
-    try { Zotero.debug("[hover-translate-eudic/prefs] refreshCategories already in progress, skipping"); } catch { /* ignore */ }
-    return;
-  }
-  refreshInProgress = true;
+  const generation = ++refreshGeneration;
   const pdbg = (m: string) => {
-    try { Zotero.debug(`[hover-translate-eudic/prefs] ${m}`); } catch { /* ignore */ }
+    try {
+      Zotero.debug(`[hover-translate-eudic/prefs] ${m}`);
+    } catch {
+      /* ignore */
+    }
   };
   pdbg("refreshCategories start");
 
   const platform = getPref("wordbookPlatform") as string;
+  const isCurrent = () =>
+    generation === refreshGeneration &&
+    getPref("wordbookPlatform") === platform;
 
   // Zotero 笔记平台：笔记名称固定为「生词本」，下拉禁用，无需远程列表
   if (platform === "zotero") {
@@ -1668,7 +1829,9 @@ async function refreshCategories(win: Window, silent: boolean) {
           menulist.menupopup || menulist.querySelector("menupopup");
         if (popup) {
           while (popup.firstChild) popup.removeChild(popup.firstChild);
-          const item = (win.document as any).createXULElement("menuitem") as any;
+          const item = (win.document as any).createXULElement(
+            "menuitem",
+          ) as any;
           item.setAttribute("value", "生词本");
           item.setAttribute("label", "生词本");
           popup.appendChild(item);
@@ -1676,12 +1839,13 @@ async function refreshCategories(win: Window, silent: boolean) {
         try {
           menulist.value = "生词本";
           menulist.label = "生词本";
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
     } catch (e: any) {
       pdbg(`zotero titles refresh error: ${e?.message || e}`);
     }
-    refreshInProgress = false;
     return;
   }
 
@@ -1692,8 +1856,7 @@ async function refreshCategories(win: Window, silent: boolean) {
     token = getPref("maimemoToken") as string;
     if (!token) {
       pdbg("no maimemo token");
-      if (!silent) win.alert(getString("hint-token-invalid"));
-      refreshInProgress = false;
+      if (!silent && isCurrent()) win.alert(getString("hint-token-invalid"));
       return;
     }
     client = new MaimemoClient(token);
@@ -1701,8 +1864,7 @@ async function refreshCategories(win: Window, silent: boolean) {
     token = getPref("shanbayToken") as string;
     if (!token) {
       pdbg("no shanbay token");
-      if (!silent) win.alert(getString("hint-token-invalid"));
-      refreshInProgress = false;
+      if (!silent && isCurrent()) win.alert(getString("hint-token-invalid"));
       return;
     }
     client = new ShanbayClient(token);
@@ -1710,8 +1872,7 @@ async function refreshCategories(win: Window, silent: boolean) {
     token = getPref("eudicToken") as string;
     if (!token) {
       pdbg("no eudic token");
-      if (!silent) win.alert(getString("hint-token-invalid"));
-      refreshInProgress = false;
+      if (!silent && isCurrent()) win.alert(getString("hint-token-invalid"));
       return;
     }
     const language = getPref("eudicLanguage") as string;
@@ -1719,15 +1880,14 @@ async function refreshCategories(win: Window, silent: boolean) {
   }
 
   const menulist = $(`zotero-prefpane-${ref}-eudicCategoryId`, win);
-  let popup: any =
-    menulist?.menupopup || menulist?.querySelector("menupopup");
+  if (!isCurrent()) return;
+  let popup: any = menulist?.menupopup || menulist?.querySelector("menupopup");
   if (!popup && menulist) {
     popup = (win.document as any).createXULElement("menupopup");
     menulist.appendChild(popup);
   }
   if (!menulist || !popup) {
     pdbg("menulist/popup not found");
-    refreshInProgress = false;
     return;
   }
 
@@ -1740,18 +1900,25 @@ async function refreshCategories(win: Window, silent: boolean) {
     } else {
       categories = await client.getCategories();
     }
+    if (!isCurrent()) return;
     if (platform === "eudic") {
       addon.data.eudic.categories = categories;
       addon.data.eudic.client = client as EudicClient;
     }
     pdbg(`got ${categories.length} categories`);
   } catch (e: any) {
+    if (!isCurrent()) return;
     pdbg(`getCategories failed: status=${e?.status} msg=${e?.message}`);
     const def = (win.document as any).createXULElement("menuitem") as any;
     def.setAttribute("value", "0");
     def.setAttribute("label", "默认生词本");
     popup.appendChild(def);
-    try { menulist.selectedIndex = 0; menulist.value = "0"; } catch { /* ignore */ }
+    try {
+      menulist.selectedIndex = 0;
+      menulist.value = "0";
+    } catch {
+      /* ignore */
+    }
     setPref("eudicCategoryId", "0");
     setPref("eudicCategoryName", "默认生词本");
     if (!silent) {
@@ -1764,10 +1931,10 @@ async function refreshCategories(win: Window, silent: boolean) {
             : `刷新失败：${e?.message || `HTTP ${status}`}`;
       win.alert(msg);
     }
-    refreshInProgress = false;
     return;
   }
 
+  if (!isCurrent()) return;
   const items: any[] = [];
   if (categories.length === 0) {
     const def = (win.document as any).createXULElement("menuitem") as any;
@@ -1786,9 +1953,11 @@ async function refreshCategories(win: Window, silent: boolean) {
   }
 
   const savedId = getPref(
-    platform === "maimemo" ? "maimemoCategoryId"
-      : platform === "shanbay" ? "shanbayCategoryId"
-      : "eudicCategoryId",
+    platform === "maimemo"
+      ? "maimemoCategoryId"
+      : platform === "shanbay"
+        ? "shanbayCategoryId"
+        : "eudicCategoryId",
   );
   let targetIdx = items.findIndex((it) => it.getAttribute("value") === savedId);
   if (targetIdx < 0) targetIdx = 0;
@@ -1799,7 +1968,9 @@ async function refreshCategories(win: Window, silent: boolean) {
     menulist.selectedIndex = targetIdx;
     menulist.value = targetId;
     menulist.label = targetLabel;
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   if (platform === "maimemo") {
     setPref("maimemoCategoryId", String(targetId));
     setPref("maimemoCategoryName", String(targetLabel));
@@ -1811,7 +1982,6 @@ async function refreshCategories(win: Window, silent: boolean) {
     setPref("eudicCategoryName", String(targetLabel));
   }
   pdbg(`selected idx=${targetIdx} id=${targetId} label=${targetLabel}`);
-  refreshInProgress = false;
 }
 
 /* ----------------------------- export helpers ----------------------------- */

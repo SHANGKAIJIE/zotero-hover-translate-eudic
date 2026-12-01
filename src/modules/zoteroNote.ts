@@ -127,7 +127,7 @@ export function noteMarkedWord(rawHTML: string): string {
 /** 条目可见文本中的首个英文词（最终回退）。 */
 export function noteFirstVisibleWord(lines: string[]): string {
   for (const line of lines) {
-    const m = line.match(/[a-zA-Z][a-zA-Z'\-]*(?: [a-zA-Z][a-zA-Z'\-]*)?/);
+    const m = line.match(/[a-zA-Z][a-zA-Z'-]*(?: [a-zA-Z][a-zA-Z'-]*)?/);
     if (m) return m[0].trim();
   }
   return "";
@@ -162,12 +162,50 @@ function formatDateLabel(date: Date): string {
 /*  Note lookup / creation                                             */
 /* ------------------------------------------------------------------ */
 
+let cachedWordbookNote: { libraryID: number; id: number } | null = null;
+let noteMutationQueue: Promise<void> = Promise.resolve();
+
+function enqueueNoteMutation<T>(operation: () => Promise<T>): Promise<T> {
+  const result = noteMutationQueue.then(operation, operation);
+  noteMutationQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function rememberWordbookNote(note: any): void {
+  const id = Number(note?.id || 0);
+  const libraryID = Number(note?.libraryID || userLibID());
+  if (id > 0 && libraryID > 0) cachedWordbookNote = { libraryID, id };
+}
+
+function getCachedWordbookNote(): any | null {
+  const cached = cachedWordbookNote;
+  if (!cached || cached.libraryID !== userLibID()) return null;
+  try {
+    const note = Zotero.Items.get(cached.id);
+    if (!isNote(note) || Number(note.libraryID) !== cached.libraryID)
+      return null;
+    const tags = typeof note.getTags === "function" ? note.getTags() : [];
+    const tagged = tags.some(
+      (t: any) => (typeof t === "string" ? t : t?.tag) === NOTE_TAG,
+    );
+    if (!tagged) return null;
+    return note;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Find the FIRST note with our tag, regardless of its current title.
  * (Requirement: renaming the note must NOT create a new note — the tag
  * is the identity, the title is cosmetic and gets restored on write.)
  */
 async function findNoteByTag(): Promise<any | null> {
+  const cached = getCachedWordbookNote();
+  if (cached) return cached;
   try {
     const search = new Zotero.Search();
     search.addCondition("libraryID", "is", String(userLibID()));
@@ -177,10 +215,17 @@ async function findNoteByTag(): Promise<any | null> {
     for (const id of ids || []) {
       try {
         const note = Zotero.Items.get(id);
-        if (isNote(note)) return note;
-      } catch { /* ignore */ }
+        if (isNote(note)) {
+          rememberWordbookNote(note);
+          return note;
+        }
+      } catch {
+        /* ignore */
+      }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return null;
 }
 
@@ -188,7 +233,7 @@ async function findNoteByTag(): Promise<any | null> {
  * Find the wordbook note (by tag); create it with `title` if missing.
  * Returns the note item, or null on failure.
  */
-export async function ensureNoteByTitle(title: string): Promise<any | null> {
+async function ensureNoteByTitleUnlocked(title: string): Promise<any | null> {
   const trimmed = (title || "").trim() || DEFAULT_TITLE;
   const existing = await findNoteByTag();
   if (existing) return existing;
@@ -201,11 +246,19 @@ export async function ensureNoteByTitle(title: string): Promise<any | null> {
     // notifierData 抑制事件循环：Zotero 9 中 saveTx 若不抑制，
     // 笔记编辑器/其他监听器会响应 item 变更导致卡死（参考项目同款写法）。
     await note.saveTx({ notifierData: {} });
+    rememberWordbookNote(note);
     return note;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] create note error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] create note error: ${e?.message || e}`,
+    );
     return null;
   }
+}
+
+/** 对外的查找/创建入口也进入同一队列，避免首次读取与加词并发创建重复笔记。 */
+export async function ensureNoteByTitle(title: string): Promise<any | null> {
+  return enqueueNoteMutation(() => ensureNoteByTitleUnlocked(title));
 }
 
 /** List existing notes (with our tag) as {id, name} for the edit dialog. */
@@ -226,18 +279,24 @@ export async function listNotes(): Promise<{ id: string; name: string }[]> {
         if (seen.has(t)) continue;
         seen.add(t);
         out.push({ id: String(id), name: t });
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return out;
 }
 
 /** Create a new note wordbook (edit dialog "添加"). */
 export async function createNoteWordbook(name: string): Promise<boolean> {
-  const trimmed = (name || "").trim();
-  if (!trimmed) return false;
-  const note = await ensureNoteByTitle(trimmed);
-  return !!note;
+  return enqueueNoteMutation(async () => {
+    const trimmed = (name || "").trim();
+    if (!trimmed) return false;
+    const note = await ensureNoteByTitleUnlocked(trimmed);
+    return !!note;
+  });
 }
 
 /** Rename a note wordbook (edit dialog "重命名"). */
@@ -246,24 +305,33 @@ export async function renameNoteWordbook(
   _currentName: string,
   newName: string,
 ): Promise<boolean> {
-  const trimmed = (newName || "").trim();
-  if (!trimmed) return false;
-  try {
-    const note = Zotero.Items.get(Number(id));
-    if (!isNote(note)) return false;
+  return enqueueNoteMutation(async () => {
+    const trimmed = (newName || "").trim();
+    if (!trimmed) return false;
     try {
-      note.setField("title", trimmed);
-    } catch { /* ignore */ }
-    // Also update the <h1> inside the note body so noteTitle() stays in sync.
-    const html = note.getNote() || "";
-    const newHtml = html.replace(/<h1>[\s\S]*?<\/h1>/i, `<h1>${escapeHtml(trimmed)}</h1>`);
-    note.setNote(newHtml || html);
-    await note.saveTx({ notifierData: {} });
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] rename error: ${e?.message || e}`);
-    return false;
-  }
+      const note = Zotero.Items.get(Number(id));
+      if (!isNote(note)) return false;
+      try {
+        note.setField("title", trimmed);
+      } catch {
+        /* ignore */
+      }
+      // Also update the <h1> inside the note body so noteTitle() stays in sync.
+      const html = note.getNote() || "";
+      const newHtml = html.replace(
+        /<h1>[\s\S]*?<\/h1>/i,
+        `<h1>${escapeHtml(trimmed)}</h1>`,
+      );
+      note.setNote(newHtml || html);
+      await note.saveTx({ notifierData: {} });
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] rename error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /** Delete a note wordbook (edit dialog "删除"). */
@@ -271,15 +339,21 @@ export async function deleteNoteWordbook(
   id: string,
   _name: string,
 ): Promise<boolean> {
-  try {
-    const note = Zotero.Items.get(Number(id));
-    if (!isNote(note)) return false;
-    await note.eraseTx();
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] delete error: ${e?.message || e}`);
-    return false;
-  }
+  return enqueueNoteMutation(async () => {
+    try {
+      const numericID = Number(id);
+      const note = Zotero.Items.get(numericID);
+      if (!isNote(note)) return false;
+      await note.eraseTx();
+      if (cachedWordbookNote?.id === numericID) cachedWordbookNote = null;
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] delete error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -317,7 +391,8 @@ export function renderEntryHTML(w: {
   const phon = (w.phon || "").trim();
   const exp = (w.exp || "").trim();
   const src = (w.src || "").trim();
-  const status = w.status === "completed" || w.status === "failed" ? w.status : "";
+  const status =
+    w.status === "completed" || w.status === "failed" ? w.status : "";
   const tries = Number.isInteger(w.tries) ? String(w.tries) : "";
 
   const attrs = [
@@ -326,7 +401,9 @@ export function renderEntryHTML(w: {
     src ? `data-hte-src="${escapeHtml(src)}"` : "",
     status ? `data-hte-status="${status}"` : "",
     tries ? `data-hte-tries="${tries}"` : "",
-  ].filter(Boolean).join(" ");
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   const icon = STATUS_SYMBOLS[status] ? `${STATUS_SYMBOLS[status]} ` : "";
   const link = src
@@ -396,7 +473,7 @@ function readMarkedWord(rawHTML: string): string {
 /** First visible English word in the entry text. */
 function readFirstVisibleWord(lines: string[]): string {
   for (const line of lines) {
-    const m = line.match(/[a-zA-Z][a-zA-Z'\-]*(?: [a-zA-Z][a-zA-Z'\-]*)?/);
+    const m = line.match(/[a-zA-Z][a-zA-Z'-]*(?: [a-zA-Z][a-zA-Z'-]*)?/);
     if (m) return m[0].trim();
   }
   return "";
@@ -439,17 +516,22 @@ export function parseNoteHTML(html: string): {
     }
     word = word.trim();
 
-    let phon = readAttr(raw, "data-hte-phon")
-      || readAttr(raw, "data-vb-phone")
-      || readAttr(raw, "data-vb-phon");
-    let exp = readAttr(raw, "data-vb-def") || readAttr(raw, "data-vb-trans") || "";
-    const src = readAttr(raw, "data-hte-src")
-      || readAttr(raw, "data-vb-src")
+    let phon =
+      readAttr(raw, "data-hte-phon") ||
+      readAttr(raw, "data-vb-phone") ||
+      readAttr(raw, "data-vb-phon");
+    let exp =
+      readAttr(raw, "data-vb-def") || readAttr(raw, "data-vb-trans") || "";
+    const src =
+      readAttr(raw, "data-hte-src") ||
+      readAttr(raw, "data-vb-src") ||
       // href 回退必须深解码：Zotero 9 多次保存后 href 中的 `&` 会累积转义
       // （&amp; → &amp;amp; → …），只解码一层会继续累积并损坏 position 参数。
-      || decodeHtmlDeep(raw.match(/href="(zotero:\/\/open-pdf[^"]+)"/i)?.[1] || "");
-    let status = readAttr(raw, "data-hte-status")
-      || readAttr(raw, "data-vb-status") || "";
+      decodeHtmlDeep(
+        raw.match(/href="(zotero:\/\/open-pdf[^"]+)"/i)?.[1] || "",
+      );
+    let status =
+      readAttr(raw, "data-hte-status") || readAttr(raw, "data-vb-status") || "";
     if (!status) {
       // 可见文本 fallback：Zotero 保存笔记时会剥离 data-* 属性，但可见符号
       // 前缀（❌/✅）会保留 —— 与参考项目 zotero-vocab-builder 的状态符号
@@ -458,17 +540,26 @@ export function parseNoteHTML(html: string): {
       if (firstLine.startsWith("\u274c")) status = "failed";
       else if (firstLine.startsWith("\u2705")) status = "completed";
     }
-    const tries = Number.parseInt(
-      readAttr(raw, "data-hte-tries") || readAttr(raw, "data-vb-tries") || "0",
-      10,
-    ) || 0;
+    const tries =
+      Number.parseInt(
+        readAttr(raw, "data-hte-tries") ||
+          readAttr(raw, "data-vb-tries") ||
+          "0",
+        10,
+      ) || 0;
 
     // Parse visible "音标：" / "释义：" lines (our format)
     for (const line of visibleLines(raw)) {
       const pm = line.match(/^音标[：:]\s*([\s\S]+)$/);
-      if (pm) { phon = pm[1].trim(); continue; }
+      if (pm) {
+        phon = pm[1].trim();
+        continue;
+      }
       const em = line.match(/^释义[：:]\s*([\s\S]+)$/);
-      if (em) { exp = em[1].trim(); continue; }
+      if (em) {
+        exp = em[1].trim();
+        continue;
+      }
     }
 
     const key = word.toLowerCase();
@@ -502,7 +593,9 @@ export function buildSourceLink(opts: {
     try {
       const path = Zotero.URI.getLibraryPath(libID);
       if (path && !/^users\//i.test(path)) libraryPath = path;
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     const params: string[] = [];
     if (Number.isInteger(opts.pageIndex) && (opts.pageIndex as number) >= 0) {
       params.push(`page=${(opts.pageIndex as number) + 1}`);
@@ -520,7 +613,9 @@ export function buildSourceLink(opts: {
     const qs = params.length ? `?${params.join("&")}` : "";
     return `zotero://open-pdf/${libraryPath}/items/${encodeURIComponent(key)}${qs}`;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] buildSourceLink error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] buildSourceLink error: ${e?.message || e}`,
+    );
     return "";
   }
 }
@@ -538,70 +633,87 @@ export async function addWordToNote(params: {
   status?: string;
   tries?: number;
 }): Promise<boolean> {
-  try {
-    const note = await ensureNoteByTitle(params.title);
-    if (!note) return false;
-    await note.reload();
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureNoteByTitleUnlocked(params.title);
+      if (!note) return false;
+      await note.reload();
 
-    const html = note.getNote() || "";
-    const entries = parseNoteHTML(html);
+      const html = note.getNote() || "";
+      const entries = parseNoteHTML(html);
 
-    const cleaned = (params.word || "").trim();
-    if (!cleaned) return false;
-    if (entries.some((e) => e.word.toLowerCase() === cleaned.toLowerCase())) {
-      return true; // already present, not an error
+      const cleaned = (params.word || "").trim();
+      if (!cleaned) return false;
+      if (entries.some((e) => e.word.toLowerCase() === cleaned.toLowerCase())) {
+        return true; // already present, not an error
+      }
+
+      // 新词插入到列表最前面（需求：新加入的生词放在前面，参考参考项目）
+      entries.unshift({
+        word: cleaned,
+        phon: params.phon || "",
+        exp: params.exp || "",
+        src: params.src || "",
+        status: params.status || "",
+        tries: params.tries || 0,
+      });
+
+      // 标题固定用传入的 title（生词本名），即使笔记被手动改名也还原为生词本名
+      note.setNote(renderNoteHTML(params.title || DEFAULT_TITLE, entries));
+      // notifierData 抑制事件循环，避免 Zotero 9 卡死（参考项目同款写法）
+      await note.saveTx({ notifierData: {} });
+      Zotero.debug(
+        `[hover-translate-eudic/note] saved word: "${cleaned}" (total ${entries.length})`,
+      );
+      // 翻译失败（如离线）时弹窗提醒，联网重启后 Zotero 会自动重试补全
+      if (params.status === "failed") {
+        pwNotify(`已添加，联网重启后自动重试补全：${cleaned}`, "info");
+      }
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] addWordToNote error: ${e?.message || e}`,
+      );
+      return false;
     }
-
-    // 新词插入到列表最前面（需求：新加入的生词放在前面，参考参考项目）
-    entries.unshift({
-      word: cleaned,
-      phon: params.phon || "",
-      exp: params.exp || "",
-      src: params.src || "",
-      status: params.status || "",
-      tries: params.tries || 0,
-    });
-
-    // 标题固定用传入的 title（生词本名），即使笔记被手动改名也还原为生词本名
-    note.setNote(renderNoteHTML(params.title || DEFAULT_TITLE, entries));
-    // notifierData 抑制事件循环，避免 Zotero 9 卡死（参考项目同款写法）
-    await note.saveTx({ notifierData: {} });
-    Zotero.debug(`[hover-translate-eudic/note] saved word: "${cleaned}" (total ${entries.length})`);
-    // 翻译失败（如离线）时弹窗提醒，联网重启后 Zotero 会自动重试补全
-    if (params.status === "failed") {
-      pwNotify(`已添加，联网重启后自动重试补全：${cleaned}`, "info");
-    }
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] addWordToNote error: ${e?.message || e}`);
-    return false;
-  }
+  });
 }
 
 /**
  * 按 word（大小写不敏感）删除笔记中的词条（生词本面板删除用）。
  * 删除后重写整篇笔记；找不到返回 false。
  */
-export async function deleteWordFromNote(title: string, word: string): Promise<boolean> {
-  try {
-    const note = await ensureNoteByTitle(title);
-    if (!note) return false;
-    await note.reload();
+export async function deleteWordFromNote(
+  title: string,
+  word: string,
+): Promise<boolean> {
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureNoteByTitleUnlocked(title);
+      if (!note) return false;
+      await note.reload();
 
-    const entries = parseNoteHTML(note.getNote() || "");
-    const target = String(word || "").trim().toLowerCase();
-    const before = entries.length;
-    const kept = entries.filter((e) => e.word.toLowerCase() !== target);
-    if (kept.length === before) return false; // not found
+      const entries = parseNoteHTML(note.getNote() || "");
+      const target = String(word || "")
+        .trim()
+        .toLowerCase();
+      const before = entries.length;
+      const kept = entries.filter((e) => e.word.toLowerCase() !== target);
+      if (kept.length === before) return false; // not found
 
-    note.setNote(renderNoteHTML(title, kept));
-    await note.saveTx({ notifierData: {} });
-    Zotero.debug(`[hover-translate-eudic/note] deleted word: "${word}" (total ${kept.length})`);
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] deleteWordFromNote error: ${e?.message || e}`);
-    return false;
-  }
+      note.setNote(renderNoteHTML(title, kept));
+      await note.saveTx({ notifierData: {} });
+      Zotero.debug(
+        `[hover-translate-eudic/note] deleted word: "${word}" (total ${kept.length})`,
+      );
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] deleteWordFromNote error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /**
@@ -613,53 +725,73 @@ export async function updateWordInNote(
   word: string,
   patch: { word?: string; phon?: string; exp?: string; src?: string },
 ): Promise<boolean> {
-  try {
-    const note = await ensureNoteByTitle(title);
-    if (!note) return false;
-    await note.reload();
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureNoteByTitleUnlocked(title);
+      if (!note) return false;
+      await note.reload();
 
-    const entries = parseNoteHTML(note.getNote() || "");
-    const target = String(word || "").trim().toLowerCase();
-    let changed = false;
-    const updated = entries.map((e) => {
-      if (e.word.toLowerCase() !== target) return e;
-      changed = true;
-      return {
-        word: patch.word !== undefined ? patch.word : e.word,
-        phon: patch.phon !== undefined ? patch.phon : e.phon,
-        exp: patch.exp !== undefined ? patch.exp : e.exp,
-        src: patch.src !== undefined ? patch.src : e.src,
-        status: e.status,
-        tries: e.tries,
-      };
-    });
-    if (!changed) return false;
+      const entries = parseNoteHTML(note.getNote() || "");
+      const target = String(word || "")
+        .trim()
+        .toLowerCase();
+      let changed = false;
+      const updated = entries.map((e) => {
+        if (e.word.toLowerCase() !== target) return e;
+        changed = true;
+        return {
+          word: patch.word !== undefined ? patch.word : e.word,
+          phon: patch.phon !== undefined ? patch.phon : e.phon,
+          exp: patch.exp !== undefined ? patch.exp : e.exp,
+          src: patch.src !== undefined ? patch.src : e.src,
+          status: e.status,
+          tries: e.tries,
+        };
+      });
+      if (!changed) return false;
 
-    note.setNote(renderNoteHTML(title, updated));
-    await note.saveTx({ notifierData: {} });
-    Zotero.debug(`[hover-translate-eudic/note] updated word: "${word}" (total ${updated.length})`);
-    return true;
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] updateWordInNote error: ${e?.message || e}`);
-    return false;
-  }
+      note.setNote(renderNoteHTML(title, updated));
+      await note.saveTx({ notifierData: {} });
+      Zotero.debug(
+        `[hover-translate-eudic/note] updated word: "${word}" (total ${updated.length})`,
+      );
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] updateWordInNote error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
 }
 
 /** Read all entries from the note. */
-export async function getWordsFromNote(title: string): Promise<
+export async function getWordsFromNote(
+  title: string,
+): Promise<
   { word: string; phon: string; exp: string; add_time: string; src: string }[]
 > {
-  const note = await ensureNoteByTitle(title);
-  if (!note) return [];
-  try {
-    await note.reload();
-    const entries = parseNoteHTML(note.getNote() || "");
-    const now = new Date().toISOString().replace("T", " ").slice(0, 19);
-    return entries.map((e) => ({ word: e.word, phon: e.phon, exp: e.exp, add_time: now, src: e.src }));
-  } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] getWordsFromNote error: ${e?.message || e}`);
-    return [];
-  }
+  return enqueueNoteMutation(async () => {
+    const note = await ensureNoteByTitleUnlocked(title);
+    if (!note) return [];
+    try {
+      await note.reload();
+      const entries = parseNoteHTML(note.getNote() || "");
+      const now = new Date().toISOString().replace("T", " ").slice(0, 19);
+      return entries.map((e) => ({
+        word: e.word,
+        phon: e.phon,
+        exp: e.exp,
+        add_time: now,
+        src: e.src,
+      }));
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] getWordsFromNote error: ${e?.message || e}`,
+      );
+      return [];
+    }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -672,7 +804,10 @@ export async function getWordsFromNote(title: string): Promise<
  * @param tagFilter 可选：仅返回带指定 tag 的注释（术语注释用 terminologyTagName
  *   过滤，避免误伤同名词条的生词注释；不传则匹配全部）。
  */
-async function findAnnotationsByWord(word: string, tagFilter?: string): Promise<any[]> {
+async function findAnnotationsByWord(
+  word: string,
+  tagFilter?: string,
+): Promise<any[]> {
   const out: any[] = [];
   try {
     const search = new Zotero.Search();
@@ -683,10 +818,13 @@ async function findAnnotationsByWord(word: string, tagFilter?: string): Promise<
       let ann: any;
       try {
         ann = Zotero.Items.get(id);
-      } catch { continue; }
+      } catch {
+        continue;
+      }
       if (!ann || ann.itemType !== "annotation") continue;
       if (tagFilter) {
-        const tags = ((ann.getTags && ann.getTags()) as Array<{ tag: string }>) || [];
+        const tags =
+          ((ann.getTags && ann.getTags()) as Array<{ tag: string }>) || [];
         if (!tags.some((t) => t.tag === tagFilter)) continue;
       }
       const text = String(ann.annotationText || "");
@@ -694,7 +832,9 @@ async function findAnnotationsByWord(word: string, tagFilter?: string): Promise<
       out.push(ann);
     }
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] findAnnotationsByWord error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] findAnnotationsByWord error: ${e?.message || e}`,
+    );
   }
   return out;
 }
@@ -724,8 +864,12 @@ export async function updateAnnotationsForWord(
 ): Promise<number> {
   const dbg = (m: string) => {
     try {
-      Zotero.debug(`[hover-translate-eudic/note] updateAnnotationsForWord: ${m}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/note] updateAnnotationsForWord: ${m}`,
+      );
+    } catch {
+      /* ignore */
+    }
   };
   let updated = 0;
   try {
@@ -774,7 +918,11 @@ export async function updateAnnotationsForWord(
                 // 旧释义完全找不到 → 尝试整体替换 text 中的翻译行
                 const oldBodyExp = extractTranslationFromBodyText(text);
                 if (oldBodyExp) {
-                  const newText = replaceTranslationInComment(text, oldBodyExp, newExp);
+                  const newText = replaceTranslationInComment(
+                    text,
+                    oldBodyExp,
+                    newExp,
+                  );
                   if (newText !== text) {
                     text = newText;
                     changed = true;
@@ -803,7 +951,9 @@ export async function updateAnnotationsForWord(
     }
     dbg(`word="${oldWord}" done, updated=${updated}`);
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] updateAnnotationsForWord error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] updateAnnotationsForWord error: ${e?.message || e}`,
+    );
   }
   return updated;
 }
@@ -814,11 +964,18 @@ export async function updateAnnotationsForWord(
  * @param tagFilter 可选：仅删除带指定 tag 的注释（术语场景传术语 tag）
  * @returns 成功删除的注释数
  */
-export async function deleteAnnotationsForWord(word: string, tagFilter?: string): Promise<number> {
+export async function deleteAnnotationsForWord(
+  word: string,
+  tagFilter?: string,
+): Promise<number> {
   const dbg = (m: string) => {
     try {
-      Zotero.debug(`[hover-translate-eudic/note] deleteAnnotationsForWord: ${m}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/note] deleteAnnotationsForWord: ${m}`,
+      );
+    } catch {
+      /* ignore */
+    }
   };
   let deleted = 0;
   try {
@@ -835,7 +992,9 @@ export async function deleteAnnotationsForWord(word: string, tagFilter?: string)
     }
     dbg(`word="${word}" done, deleted=${deleted}`);
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] deleteAnnotationsForWord error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] deleteAnnotationsForWord error: ${e?.message || e}`,
+    );
   }
   return deleted;
 }
@@ -848,9 +1007,15 @@ export async function deleteAnnotationsForWord(word: string, tagFilter?: string)
  * 匹配才能替换成功，这是编辑同步生效的关键）。
  * body 模式 "翻译\n单词" 中翻译行不会误伤（仅当行内单词独立成词时）。
  */
-function replaceWordTokenInText(text: string, oldWord: string, newWord: string): string {
+function replaceWordTokenInText(
+  text: string,
+  oldWord: string,
+  newWord: string,
+): string {
   const lines = String(text || "").split("\n");
-  const ow = String(oldWord || "").trim().toLowerCase();
+  const ow = String(oldWord || "")
+    .trim()
+    .toLowerCase();
   const changed = lines.map((line) => {
     const l = String(line || "");
     const lt = l.trim().toLowerCase();
@@ -866,10 +1031,13 @@ function replaceWordTokenInText(text: string, oldWord: string, newWord: string):
 
 /** 从 body 模式注释 text（"翻译\n单词" 或 "单词\n翻译"）提取翻译部分（非单词的行）。 */
 function extractTranslationFromBodyText(text: string): string {
-  const lines = String(text || "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = String(text || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
   if (lines.length <= 1) return "";
   // 单词行：最后一个英文单词 token（body 模式单词在首或尾行）
-  const isWordLike = (s: string): boolean => /^[a-zA-Z][a-zA-Z'\-]*$/.test(s);
+  const isWordLike = (s: string): boolean => /^[a-zA-Z][a-zA-Z'-]*$/.test(s);
   // 找单词行：最后一个看起来是纯单词的行
   let wordLineIdx = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -890,9 +1058,13 @@ function extractTranslationFromBodyText(text: string): string {
  * 子串；若旧释义找不到（用户可能把释义改得面目全非），则把整段翻译行
  * 替换为新释义（wordPosition=comment 时 comment="单词\n翻译" 保留单词行）。
  */
-function replaceTranslationInComment(comment: string, oldExp: string, newExp: string): string {
+function replaceTranslationInComment(
+  comment: string,
+  oldExp: string,
+  newExp: string,
+): string {
   const lines = String(comment || "").split("\n");
-  const isWordLike = (s: string): boolean => /^[a-zA-Z][a-zA-Z'\-]*$/.test(s);
+  const isWordLike = (s: string): boolean => /^[a-zA-Z][a-zA-Z'-]*$/.test(s);
   const oe = String(oldExp || "").trim();
   const ne = String(newExp || "").trim();
 
@@ -926,13 +1098,17 @@ export async function openNoteForEditing(title: string): Promise<boolean> {
         (win as any).ZoteroPane.openNoteWindow(noteID);
         return true;
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
   try {
     (Zotero.Notes as any).open(noteID, null, { openInWindow: true });
     return true;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] openNoteForEditing error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] openNoteForEditing error: ${e?.message || e}`,
+    );
     return false;
   }
 }
@@ -979,12 +1155,16 @@ export function parseSourceLink(src: string): {
     try {
       const raw = params.get("position");
       if (raw) position = JSON.parse(raw);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
 
     const libraryID =
       libraryPath === "library"
         ? userLibID()
-        : Number((Zotero.URI.getPathLibrary(libraryPath) as any)?.libraryID || 0);
+        : Number(
+            (Zotero.URI.getPathLibrary(libraryPath) as any)?.libraryID || 0,
+          );
     if (!libraryID) return null;
 
     const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey) as any;
@@ -992,7 +1172,9 @@ export function parseSourceLink(src: string): {
     if (!itemID) return null;
     return { itemID, pageIndex, position };
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] parseSourceLink error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] parseSourceLink error: ${e?.message || e}`,
+    );
     return null;
   }
 }
@@ -1015,11 +1197,15 @@ function getReaderByItemID(itemID: number): any | null {
     }
     return (
       list.find((entry) => {
-        const reader = entry?.tabID ? Zotero.Reader.getByTabID(entry.tabID) : entry;
+        const reader = entry?.tabID
+          ? Zotero.Reader.getByTabID(entry.tabID)
+          : entry;
         return Number(reader?.itemID || reader?._item?.id || 0) === itemID;
       }) || null
     );
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return null;
 }
 
@@ -1038,18 +1224,25 @@ async function waitForReaderByItemID(itemID: number): Promise<any | null> {
  * secondaryViewFindState 机制，参考 zotero-vocab-builder 的
  * triggerNativeReaderFind）。返回是否成功触发。
  */
-async function triggerNativeReaderFind(reader: any, query: string): Promise<boolean> {
+async function triggerNativeReaderFind(
+  reader: any,
+  query: string,
+): Promise<boolean> {
   const internalReader = reader?._internalReader || reader;
   if (!internalReader) return false;
 
   const primary = internalReader._lastViewPrimary ?? true;
   const stateKey = primary ? "primaryViewFindState" : "secondaryViewFindState";
-  const view = primary ? internalReader._primaryView : internalReader._secondaryView;
+  const view = primary
+    ? internalReader._primaryView
+    : internalReader._secondaryView;
   if (!view) return false;
 
   try {
     await view.initializedPromise;
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   const baseState = {
     popupOpen: internalReader?._state?.[stateKey]?.popupOpen ?? false,
@@ -1065,7 +1258,9 @@ async function triggerNativeReaderFind(reader: any, query: string): Promise<bool
   };
 
   if (typeof internalReader._updateState === "function") {
-    internalReader._updateState({ [stateKey]: { ...baseState, active: false } });
+    internalReader._updateState({
+      [stateKey]: { ...baseState, active: false },
+    });
     internalReader._updateState({ [stateKey]: baseState });
     return true;
   }
@@ -1092,7 +1287,9 @@ async function getReaderSearchContext(reader: any): Promise<{
     if (app) {
       try {
         await app.initializedPromise;
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       if (
         typeof app.findController?.executeCommand === "function" ||
         typeof app.eventBus?.dispatch === "function" ||
@@ -1113,7 +1310,10 @@ async function getReaderSearchContext(reader: any): Promise<{
  *   2. PDFViewerApplication.findController.executeCommand / eventBus.dispatch
  *   3. iframeWindow.find 兜底
  */
-async function highlightWordInReader(reader: any, query: string): Promise<void> {
+async function highlightWordInReader(
+  reader: any,
+  query: string,
+): Promise<void> {
   const q = String(query || "").trim();
   if (!q) return;
 
@@ -1137,11 +1337,18 @@ async function highlightWordInReader(reader: any, query: string): Promise<void> 
     };
     if (typeof app?.findController?.executeCommand === "function") {
       app.findController.executeCommand("find", searchState);
-      app.findController.executeCommand("find", { ...searchState, type: "again" });
+      app.findController.executeCommand("find", {
+        ...searchState,
+        type: "again",
+      });
       return;
     }
     if (typeof app?.eventBus?.dispatch === "function") {
-      app.eventBus.dispatch("find", { source: app || reader, type: "", ...searchState });
+      app.eventBus.dispatch("find", {
+        source: app || reader,
+        type: "",
+        ...searchState,
+      });
       await sleep(120);
       app.eventBus.dispatch("find", {
         source: app || reader,
@@ -1150,14 +1357,18 @@ async function highlightWordInReader(reader: any, query: string): Promise<void> 
       });
       return;
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   try {
     iframeWindow?.focus?.();
     if (typeof iframeWindow?.find === "function") {
       iframeWindow.find(q, false, false, true, false, false, false);
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /** Open the PDF reader at the parsed source location (position-aware). */
@@ -1173,7 +1384,9 @@ export async function openSourceLink(src: string, query = ""): Promise<void> {
       allowDuplicate: false,
     });
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] openSourceLink error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] openSourceLink error: ${e?.message || e}`,
+    );
   }
 
   // 打开后等待 reader 实例出现，对单词执行 find 高亮（跳转到原文位置并高亮）。
@@ -1221,6 +1434,8 @@ function readSourceQuery(anchor: any): string {
   }
 }
 
+const noteSourceLinkListeners = new Map<Document, EventListener>();
+
 /** Attach click listeners to our note editors so ↗ links navigate. */
 export function attachNoteEditorLinks(): void {
   try {
@@ -1231,30 +1446,43 @@ export function attachNoteEditorLinks(): void {
       if (!win || !doc) continue;
       if (doc._hteSourceLinksAttached) continue;
 
-      doc.addEventListener(
-        "click",
-        (event: any) => {
-          const anchor = findSourceAnchor(event.target);
-          if (!anchor) return;
-          const src = String(
-            anchor.getAttribute("data-hte-src") ||
-              anchor.getAttribute("href") ||
-              "",
-          ).trim();
-          if (!src) return;
-          event.preventDefault();
-          event.stopPropagation();
-          // 传单词作为高亮 query（跳转到原文位置后高亮显示）
-          void openSourceLink(src, readSourceQuery(anchor));
-        },
-        true,
-      );
+      const clickHandler: EventListener = (event: any) => {
+        const anchor = findSourceAnchor(event.target);
+        if (!anchor) return;
+        const src = String(
+          anchor.getAttribute("data-hte-src") ||
+            anchor.getAttribute("href") ||
+            "",
+        ).trim();
+        if (!src) return;
+        event.preventDefault();
+        event.stopPropagation();
+        // 传单词作为高亮 query（跳转到原文位置后高亮显示）
+        void openSourceLink(src, readSourceQuery(anchor));
+      };
+      doc.addEventListener("click", clickHandler, true);
 
       doc._hteSourceLinksAttached = true;
+      noteSourceLinkListeners.set(doc, clickHandler);
     }
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] attachNoteEditorLinks error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] attachNoteEditorLinks error: ${e?.message || e}`,
+    );
   }
+}
+
+/** 插件禁用/重载时主动解绑；不能假设 Zotero 退出会顺带销毁所有笔记文档。 */
+export function detachNoteEditorLinks(): void {
+  for (const [doc, handler] of noteSourceLinkListeners) {
+    try {
+      doc.removeEventListener("click", handler, true);
+      delete (doc as any)._hteSourceLinksAttached;
+    } catch {
+      /* ignore */
+    }
+  }
+  noteSourceLinkListeners.clear();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1290,7 +1518,9 @@ export async function translateWordStandalone(
           "extensions.zotero.ZoteroPDFTranslate.targetLanguage",
           true,
         ) as string) || "zh-CN";
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
 
     let translateSource = "";
     try {
@@ -1299,7 +1529,9 @@ export async function translateWordStandalone(
           "extensions.zotero.ZoteroPDFTranslate.translateSource",
           true,
         ) as string) || "";
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
 
     let dictSource = "";
     let enableDict = false;
@@ -1313,7 +1545,9 @@ export async function translateWordStandalone(
           "extensions.zotero.ZoteroPDFTranslate.dictSource",
           true,
         ) as string) || "";
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
 
     // 单服务执行（无 reader 上下文，noCheck 跳过 item 语言检查）
     const runOne = async (svc: string): Promise<any | null> => {
@@ -1373,7 +1607,9 @@ export async function translateWordStandalone(
 
     return { ok: true, result: task.result || "", phon };
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] translateWordStandalone error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] translateWordStandalone error: ${e?.message || e}`,
+    );
     return empty;
   }
 }
@@ -1400,12 +1636,12 @@ function looksLikeIPA(s: string): boolean {
 function extractPhonetic(text: string): string {
   if (!text) return "";
   // 1. [...]（支持 英 [...]、美 [...]、UK [...]、plain [...]）
-  let m = text.match(/(?:英|美|uk|us|br|am|ən|æm)?\s*\[([^\]\[]+?)\]/i);
+  let m = text.match(/(?:英|美|uk|us|br|am|ən|æm)?\s*\[([^\][]+?)\]/i);
   if (m && looksLikeIPA(m[1])) return m[1].trim();
-  m = text.match(/\[([^\]\[]+?)\]/);
+  m = text.match(/\[([^\][]+?)\]/);
   if (m && looksLikeIPA(m[1])) return m[1].trim();
   // 2. /.../（支持 UK /.../ US /.../）
-  m = text.match(/(?:uk|us|br|am|英|美)?\s*\/([^\/]+?)\//i);
+  m = text.match(/(?:uk|us|br|am|英|美)?\s*\/([^/]+?)\//i);
   if (m && looksLikeIPA(m[1])) return m[1].trim();
   // 3. 首行首词若形似 IPA
   const firstLine = text.split("\n")[0].trim();
@@ -1425,7 +1661,10 @@ function extractPhonetic(text: string): string {
  * 空白：Zotero 固有布局（min-width:300px + 常驻空标题行 + padding:10px）
  * 会在左/右/下产生大片留白，通过向该弹窗窗口注入紧凑 CSS 覆盖消除。
  */
-function pwNotify(message: string, tone: "success" | "error" | "info" = "info"): void {
+function pwNotify(
+  message: string,
+  tone: "success" | "error" | "info" = "info",
+): void {
   try {
     const pw = new (Zotero as any).ProgressWindow({ closeOnClick: true });
     pw.show();
@@ -1445,7 +1684,9 @@ function pwNotify(message: string, tone: "success" | "error" | "info" = "info"):
     for (const delay of [60, 200, 500]) {
       setTimeout(() => void tightenProgressWindow(), delay);
     }
-  } catch { /* 通知失败不影响主流程 */ }
+  } catch {
+    /* 通知失败不影响主流程 */
+  }
 }
 
 /**
@@ -1471,7 +1712,9 @@ function tightenProgressWindow(): void {
       ".zotero-progress-item-hbox { min-width: 0 !important; }",
     ].join("\n");
     (doc.head || doc.documentElement).appendChild(style);
-  } catch { /* 注入失败不影响通知 */ }
+  } catch {
+    /* 注入失败不影响通知 */
+  }
 }
 
 /** 找出所有带生词本标签的笔记（可能多个，需逐个重试）。 */
@@ -1487,9 +1730,13 @@ async function findAllNotesByTag(): Promise<any[]> {
       try {
         const note = Zotero.Items.get(id);
         if (isNote(note)) out.push(note);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return out;
 }
 
@@ -1502,7 +1749,9 @@ async function findAllNotesByTag(): Promise<any[]> {
  */
 function annotationTextMatchesWord(text: string, word: string): boolean {
   const t = String(text || "").trim();
-  const w = String(word || "").trim().toLowerCase();
+  const w = String(word || "")
+    .trim()
+    .toLowerCase();
   if (!t || !w) return false;
   const tl = t.toLowerCase();
   if (tl === w) return true;
@@ -1547,8 +1796,12 @@ async function updateOfflineAnnotation(
 ): Promise<void> {
   const dbg = (m: string) => {
     try {
-      Zotero.debug(`[hover-translate-eudic/note] updateOfflineAnnotation: ${m}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/note] updateOfflineAnnotation: ${m}`,
+      );
+    } catch {
+      /* ignore */
+    }
   };
   try {
     const search = new Zotero.Search();
@@ -1560,7 +1813,9 @@ async function updateOfflineAnnotation(
       let ann: any;
       try {
         ann = Zotero.Items.get(id);
-      } catch { continue; }
+      } catch {
+        continue;
+      }
       if (!ann || ann.itemType !== "annotation") continue;
       const text = String(ann.annotationText || "");
       if (!annotationTextMatchesWord(text, word)) continue;
@@ -1579,7 +1834,9 @@ async function updateOfflineAnnotation(
     }
     dbg(`word="${word}" done, updated=${updated}`);
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] updateOfflineAnnotation error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] updateOfflineAnnotation error: ${e?.message || e}`,
+    );
   }
 }
 
@@ -1593,7 +1850,7 @@ function extractWordFromAnnotationText(text: string): string {
   for (const h of OFFLINE_HINTS) {
     t = t.split(h).join(" ");
   }
-  const m = t.match(/[a-zA-Z][a-zA-Z'\-]*/);
+  const m = t.match(/[a-zA-Z][a-zA-Z'-]*/);
   return m ? m[0] : "";
 }
 
@@ -1610,8 +1867,12 @@ function extractWordFromAnnotationText(text: string): string {
 export async function retryOfflineAnnotations(): Promise<number> {
   const dbg = (m: string) => {
     try {
-      Zotero.debug(`[hover-translate-eudic/note] retryOfflineAnnotations: ${m}`);
-    } catch { /* ignore */ }
+      Zotero.debug(
+        `[hover-translate-eudic/note] retryOfflineAnnotations: ${m}`,
+      );
+    } catch {
+      /* ignore */
+    }
   };
   try {
     const search = new Zotero.Search();
@@ -1625,7 +1886,9 @@ export async function retryOfflineAnnotations(): Promise<number> {
       let ann: any;
       try {
         ann = Zotero.Items.get(id);
-      } catch { continue; }
+      } catch {
+        continue;
+      }
       if (!ann || ann.itemType !== "annotation") continue;
       const text = String(ann.annotationText || "");
       const comment = String(ann.annotationComment || "");
@@ -1647,7 +1910,9 @@ export async function retryOfflineAnnotations(): Promise<number> {
         const text = String(ann.annotationText || "");
         const word = extractWordFromAnnotationText(text);
         if (!word) {
-          dbg(`ann id=${ann.id}: cannot extract word from text=${JSON.stringify(text.slice(0, 40))}, skip`);
+          dbg(
+            `ann id=${ann.id}: cannot extract word from text=${JSON.stringify(text.slice(0, 40))}, skip`,
+          );
           continue;
         }
         const key = `${word.toLowerCase()}|${toLemma(word).toLowerCase()}`;
@@ -1655,7 +1920,10 @@ export async function retryOfflineAnnotations(): Promise<number> {
         if (!r) {
           const res = await translateWordStandalone(word);
           // 原文词形翻译失败时回退词形还原形式
-          const fallback = res.ok && res.result ? res : await translateWordStandalone(toLemma(word));
+          const fallback =
+            res.ok && res.result
+              ? res
+              : await translateWordStandalone(toLemma(word));
           r = {
             ok: !!fallback && fallback.ok && !!fallback.result,
             result: fallback && fallback.ok ? fallback.result || "" : "",
@@ -1675,7 +1943,9 @@ export async function retryOfflineAnnotations(): Promise<number> {
     dbg(`done, completed=${done}/${pending.length}`);
     return done;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] retryOfflineAnnotations error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] retryOfflineAnnotations error: ${e?.message || e}`,
+    );
     return 0;
   }
 }
@@ -1685,7 +1955,9 @@ async function retryWordsInNote(note: any): Promise<number> {
   const dbg = (m: string) => {
     try {
       Zotero.debug(`[hover-translate-eudic/note] retryWordsInNote: ${m}`);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   try {
     await note.reload();
@@ -1693,8 +1965,7 @@ async function retryWordsInNote(note: any): Promise<number> {
     const entries = parseNoteHTML(html);
     dbg(`note id=${note.id}: parsed ${entries.length} entries`);
     const retriable = entries.filter(
-      (e) =>
-        (e.status === "failed" || e.status === "pending") && e.tries < 3,
+      (e) => (e.status === "failed" || e.status === "pending") && e.tries < 3,
     );
     dbg(
       `retriable=${retriable.length} (failed/pending with tries<3): ${retriable.map((e) => e.word).join(",") || "(none)"}`,
@@ -1739,7 +2010,9 @@ async function retryWordsInNote(note: any): Promise<number> {
     dbg(`done, retried=${retried}`);
     return retried;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] retryWordsInNote error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] retryWordsInNote error: ${e?.message || e}`,
+    );
     return 0;
   }
 }
@@ -1749,7 +2022,9 @@ export async function retryFailedWords(): Promise<number> {
   const dbg = (m: string) => {
     try {
       Zotero.debug(`[hover-translate-eudic/note] retryFailedWords: ${m}`);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   try {
     const notes = await findAllNotesByTag();
@@ -1757,7 +2032,9 @@ export async function retryFailedWords(): Promise<number> {
       dbg("no wordbook note found (tag=hover-translate-eudic-wordbook), abort");
       return 0;
     }
-    dbg(`found ${notes.length} wordbook note(s): ${notes.map((n) => n.id).join(",")}`);
+    dbg(
+      `found ${notes.length} wordbook note(s): ${notes.map((n) => n.id).join(",")}`,
+    );
 
     // 先统计总重试数，供弹窗提示
     let totalRetriable = 0;
@@ -1766,9 +2043,12 @@ export async function retryFailedWords(): Promise<number> {
         await note.reload();
         const entries = parseNoteHTML(note.getNote() || "");
         totalRetriable += entries.filter(
-          (e) => (e.status === "failed" || e.status === "pending") && e.tries < 3,
+          (e) =>
+            (e.status === "failed" || e.status === "pending") && e.tries < 3,
         ).length;
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     if (totalRetriable > 0) {
       // 弹窗提醒：正在重试 N 个待处理生词（参考项目 notify.retrying）
@@ -1782,7 +2062,9 @@ export async function retryFailedWords(): Promise<number> {
     dbg(`all notes done, retried=${total}`);
     return total;
   } catch (e: any) {
-    Zotero.debug(`[hover-translate-eudic/note] retryFailedWords error: ${e?.message || e}`);
+    Zotero.debug(
+      `[hover-translate-eudic/note] retryFailedWords error: ${e?.message || e}`,
+    );
     return 0;
   }
 }

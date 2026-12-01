@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
 """
-English word lemmatization utility using LemmInflect.
+Legacy LemmInflect comparison utility (not used by the plugin or its build).
 
-Companion reference implementation for the pure-JS lemmatizer in
-src/modules/lemmatize.ts.  The JS version is used inside the Zotero
-plugin; this Python version serves as a standalone tool for testing
-accuracy and coverage (or as a pre-processor for external workflows).
+The production implementation is the pure-TypeScript module in
+src/modules/lemmatize.ts using the generated SPECIALIST 2026 JSON tables.
+This file is retained only for historical algorithm comparison; its output is
+not a regression oracle and may intentionally differ from plugin policy.
 
 Usage:
     python lemmatize.py models better went running meeting
-    # Output:
-    #   models   → model
-    #   better   → good
-    #   went     → go
-    #   running  → run
-    #   meeting  → meeting
 
-Dependencies:
+Dependency for this optional legacy tool:
     pip install lemminflect
 """
 

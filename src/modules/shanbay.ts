@@ -54,6 +54,7 @@ export class ShanbayClient {
     const url = `${SHANBAY_BASE}${path}`;
     const options: Record<string, any> = {
       method,
+      timeout: 15000,
       headers: {
         Cookie: this.getCookie(),
         "Content-Type": "application/json",

@@ -12,15 +12,17 @@ import {
   unregisterSelectionButton,
 } from "./modules/selectionButton";
 import { registerServer, unregisterServer } from "./modules/server";
-import {
-  initHideNoteIcon,
-  cleanupHideNoteIcon,
-} from "./modules/hideNoteIcon";
+import { initHideNoteIcon, cleanupHideNoteIcon } from "./modules/hideNoteIcon";
 import {
   registerWordbookPanel,
   unregisterWordbookPanel,
 } from "./modules/wordbookPanel";
-import { attachNoteEditorLinks, retryFailedWords, retryOfflineAnnotations } from "./modules/zoteroNote";
+import {
+  attachNoteEditorLinks,
+  detachNoteEditorLinks,
+  retryFailedWords,
+  retryOfflineAnnotations,
+} from "./modules/zoteroNote";
 import { retryFailedLocalWords } from "./modules/localWordbook";
 import { getPref, registerPrefObserver } from "./utils/prefs";
 
@@ -107,35 +109,51 @@ async function onStartup() {
         Zotero.debug(
           `[hover-translate-eudic] retry attempt=${attempt} pdfReady=${pdfReady} (PDFTranslate.api.translate=${typeof (Zotero as any).PDFTranslate?.api?.translate})`,
         );
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       if (!pdfReady && attempt < 10) {
         retryTimer = setTimeout(() => runRetry(attempt + 1), 3000);
         return;
       }
       if (!pdfReady) {
         try {
-          Zotero.debug("[hover-translate-eudic] retry aborted: PDFTranslate not ready after 10 attempts");
-        } catch { /* ignore */ }
+          Zotero.debug(
+            "[hover-translate-eudic] retry aborted: PDFTranslate not ready after 10 attempts",
+          );
+        } catch {
+          /* ignore */
+        }
         return;
       }
       // 笔记重试：扫描生词本笔记中 failed/pending 词条
       void retryFailedWords().then((count) => {
         try {
           Zotero.debug(`[hover-translate-eudic] retryFinished count=${count}`);
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       });
       // 注释独立补全：扫描所有含离线提示标记的注释（与笔记状态解耦，
       // 即使笔记中该词已完成或生词本不在 Zotero 平台也能补全）
       void retryOfflineAnnotations().then((count) => {
         try {
-          Zotero.debug(`[hover-translate-eudic] annotationRetryFinished count=${count}`);
-        } catch { /* ignore */ }
+          Zotero.debug(
+            `[hover-translate-eudic] annotationRetryFinished count=${count}`,
+          );
+        } catch {
+          /* ignore */
+        }
       });
       // 本地生词表补全：重试 exp 为空且 tries<3 的行（与笔记/注释解耦）
       void retryFailedLocalWords().then((count) => {
         try {
-          Zotero.debug(`[hover-translate-eudic] localRetryFinished count=${count}`);
-        } catch { /* ignore */ }
+          Zotero.debug(
+            `[hover-translate-eudic] localRetryFinished count=${count}`,
+          );
+        } catch {
+          /* ignore */
+        }
       });
     };
     retryTimer = setTimeout(() => runRetry(), 3000);
@@ -213,16 +231,31 @@ function onShutdown(): void {
     retryTimer = null;
   }
   hoverCleanupAll();
+  detachNoteEditorLinks();
+  void import("./modules/pronunciation")
+    .then((m) => m.stopAudio())
+    .catch(() => {
+      /* ignore */
+    });
+  void import("./modules/reciteDialog")
+    .then((m) => m.closeActiveReciteDialog())
+    .catch(() => {
+      /* ignore */
+    });
   cleanupHideNoteIcon();
   unregisterSelectionButton();
   unregisterServer();
   try {
     unregisterWordbookPanel();
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   if (panelPrefObserver) {
     try {
       Zotero.Prefs.unregisterObserver(panelPrefObserver);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     panelPrefObserver = null;
   }
   if (notifierID) {

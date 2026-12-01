@@ -24,18 +24,29 @@ import {
   getReaderInnerWindow,
   getSDTViewWindows,
 } from "../utils/window";
-import { wordRangeAtOffset, snapWordAtOffset, isSingleEnglishWord, expandLigatures, isWordChar } from "./util";
+import {
+  wordRangeAtOffset,
+  snapWordAtOffset,
+  isSingleEnglishWord,
+  expandLigatures,
+  isWordChar,
+} from "./util";
 import { toLemma } from "./lemmatize";
 import { createEudicClientFromPrefs } from "./eudic";
 import { createMaimemoClientFromPrefs } from "./maimemo";
 import { createShanbayClientFromPrefs } from "./shanbay";
 import { addWord as addWordToLocal } from "./localWordbook";
-import { addWordToNote as addWordToZoteroNote, getNoteTitle } from "./zoteroNote";
+import {
+  addWordToNote as addWordToZoteroNote,
+  getNoteTitle,
+} from "./zoteroNote";
 import { setActiveAddBtn, installAddWordShortcut } from "./addWordShortcut";
+import { hasWordbookStorage } from "./wordbookStorage";
 import {
   setActivePron,
   installPronunciationShortcut,
   playAudio,
+  stopAudio,
   buildTtsFallbackUrls,
   setPronPlaying,
 } from "./pronunciation";
@@ -49,6 +60,7 @@ import {
 } from "../locate/word-locator";
 import { getPdfViewerApp } from "../locate/pdf-access";
 import { clearPageBundleCache } from "../locate/page-bundle";
+import { finishPopupRequest } from "./popupRequestState";
 
 const HIGHLIGHT_OVERLAY_ID = `${config.addonRef}-highlight-overlay`;
 const HIGHLIGHT_CLASS = `${config.addonRef}-highlight`;
@@ -110,10 +122,12 @@ function makeCacheKey(
 // --- D4: explicit language helpers ---
 function getPdfTranslateSource(): string {
   try {
-    return (Zotero.Prefs.get(
-      "extensions.zotero.ZoteroPDFTranslate.translateSource",
-      true,
-    ) as string) || "";
+    return (
+      (Zotero.Prefs.get(
+        "extensions.zotero.ZoteroPDFTranslate.translateSource",
+        true,
+      ) as string) || ""
+    );
   } catch {
     return "";
   }
@@ -121,10 +135,12 @@ function getPdfTranslateSource(): string {
 
 function getPdfTranslateTargetLang(): string {
   try {
-    return (Zotero.Prefs.get(
-      "extensions.zotero.ZoteroPDFTranslate.targetLanguage",
-      true,
-    ) as string) || "zh-CN";
+    return (
+      (Zotero.Prefs.get(
+        "extensions.zotero.ZoteroPDFTranslate.targetLanguage",
+        true,
+      ) as string) || "zh-CN"
+    );
   } catch {
     return "zh-CN";
   }
@@ -133,6 +149,8 @@ function getPdfTranslateTargetLang(): string {
 // --- D5: cached dark-mode detection ---
 let _cachedDark: boolean | null = null;
 let _themeObserver: MutationObserver | null = null;
+let _themeMedia: MediaQueryList | null = null;
+let _themeMediaHandler: (() => void) | null = null;
 let _themePollTimer: number | null = null;
 let _lastThemeSig = "";
 
@@ -166,10 +184,12 @@ function initThemeWatcher() {
     // 系统级兜底：OS 主题变化时清缓存
     const mql = mainWin.matchMedia("(prefers-color-scheme: dark)");
     if (mql) {
-      mql.addEventListener("change", () => {
+      _themeMedia = mql;
+      _themeMediaHandler = () => {
         _cachedDark = null;
         refreshAllPopupThemes();
-      });
+      };
+      mql.addEventListener("change", _themeMediaHandler);
     }
     // Zotero 级（zotero-style 约定）：主窗口根元素上的 theme="dark"/"light"
     // 属性是用户切换日间/夜间的权威信号。用 MutationObserver 监听该属性变化，
@@ -188,7 +208,9 @@ function initThemeWatcher() {
         if (body && body !== root) {
           _themeObserver.observe(body, { attributes: true, subtree: false });
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     // 轮询兜底：某些主题机制（zotero-style 6 / Zotero 9）可能不触发上述事件，
     // 每 3 秒对比主题指纹，变化则刷新（与既有 2s 读者轮询互不干扰）。
@@ -203,15 +225,28 @@ function initThemeWatcher() {
             _cachedDark = null;
             refreshAllPopupThemes();
           }
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }, 3000);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   } catch {
     /* ignore */
   }
 }
 
 function stopThemeWatcher() {
+  if (_themeMedia && _themeMediaHandler) {
+    try {
+      _themeMedia.removeEventListener("change", _themeMediaHandler);
+    } catch {
+      /* ignore */
+    }
+  }
+  _themeMedia = null;
+  _themeMediaHandler = null;
   try {
     _themeObserver?.disconnect();
   } catch {
@@ -223,7 +258,9 @@ function stopThemeWatcher() {
       const win = Zotero.getMainWindow();
       win.clearInterval(_themePollTimer);
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   _themePollTimer = null;
 }
 
@@ -235,10 +272,14 @@ function refreshAllPopupThemes() {
   for (const { innerWin } of attached.values()) {
     try {
       // 弹窗换肤：更新根元素 CSS 变量
-      const popup = innerWin.document.getElementById(POPUP_ID) as HTMLElement | null;
+      const popup = innerWin.document.getElementById(
+        POPUP_ID,
+      ) as HTMLElement | null;
       if (popup) applyThemeVars(popup, getThemeColors(innerWin));
       // 双弹窗:释义弹窗同步换肤(否则主题切换后两窗一深一浅)
-      const dictPopup = innerWin.document.getElementById(DICT_POPUP_ID) as HTMLElement | null;
+      const dictPopup = innerWin.document.getElementById(
+        DICT_POPUP_ID,
+      ) as HTMLElement | null;
       if (dictPopup) applyThemeVars(dictPopup, getThemeColors(innerWin));
       // 悬停高亮换色：夜间 normal+半透明（白字可读），日间 multiply+原色
       const dark = isDarkMode(innerWin);
@@ -248,19 +289,31 @@ function refreshAllPopupThemes() {
       // 跨文档(2026-08-12 修复)：高亮可能挂在 viewer iframe 的 pageEl,
       // 与 refreshAllPopupThemes 的 innerWin 不同文档 → 按实际挂载文档换色。
       const docs = new Set<Document>();
-      try { docs.add(innerWin.document); } catch { /* ignore */ }
+      try {
+        docs.add(innerWin.document);
+      } catch {
+        /* ignore */
+      }
       const last = lastHighlightDoc(innerWin);
       if (last) {
-        try { docs.add(last); } catch { /* ignore */ }
+        try {
+          docs.add(last);
+        } catch {
+          /* ignore */
+        }
       }
       for (const d of docs) {
         try {
-          const hl = d.querySelectorAll(`.${HIGHLIGHT_CLASS}, #${HIGHLIGHT_OVERLAY_ID}`);
+          const hl = d.querySelectorAll(
+            `.${HIGHLIGHT_CLASS}, #${HIGHLIGHT_OVERLAY_ID}`,
+          );
           for (const el of hl) {
             (el as HTMLElement).style.mixBlendMode = blend;
             (el as HTMLElement).style.background = bg;
           }
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
     } catch {
       /* ignore detached reader */
@@ -291,7 +344,9 @@ export function initHoverTranslate() {
 function attachToAllReaders() {
   const readers = getAllReaders();
   if (readers.length > 0) {
-    dbg(`attachToAllReaders: ${readers.length} reader(s), attached=${attached.size}`);
+    dbg(
+      `attachToAllReaders: ${readers.length} reader(s), attached=${attached.size}`,
+    );
   }
   for (const reader of readers) {
     // v0.4.x P4:已附加或 attach 进行中 → 跳过。attaching 防止 async
@@ -373,7 +428,10 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   let preheatTimer: number | null = null; // preheat request (shorter debounce)
   let sweepPreheatTimer: number | null = null; // shared click/modifier preheat
   let lastWord = "";
-  const lastWordRef = { get: () => lastWord, set: (v: string) => (lastWord = v) };
+  const lastWordRef = {
+    get: () => lastWord,
+    set: (v: string) => (lastWord = v),
+  };
   // Track the last hit (word + range) so the keydown handler can trigger
   // translation when the user presses modifier keys while hovering.
   let lastHit: { word: string; range: Range } | null = null;
@@ -383,12 +441,25 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   };
   /** Track the sentence context (surrounding text) of the most recent hovered word. */
   let lastContextLine = "";
-  const contextLineRef = { get: () => lastContextLine, set: (v: string) => (lastContextLine = v) };
+  const contextLineRef = {
+    get: () => lastContextLine,
+    set: (v: string) => (lastContextLine = v),
+  };
   let moveCount = 0;
   // Track the window the mouse is currently over. The popup/highlight MUST
   // be created in THIS window (not the outer reader window), otherwise an
   // inner pdf.js iframe would render the popup invisible/occluded.
   const activeWinRef = { win: innerWin };
+  const cancelHoverDelay = () => {
+    if (hoverTimer != null) {
+      try {
+        activeWinRef.win.clearTimeout(hoverTimer);
+      } catch {
+        /* ignore */
+      }
+      hoverTimer = null;
+    }
+  };
 
   // D3 preheat: shorter debounce starts a background translation that
   // writes into D2 cache. The popup gate (hoverDelay) fires later and
@@ -404,19 +475,33 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     // Short-debounce background preheat (D3: no popup, just cache fill).
     preheatTimer = win.setTimeout(() => {
       preheatTimer = null;
-      translateWord(word, reader).then(() => {
-        dbg(`preheat done for "${word}"`);
-      }).catch(() => { /* ignore */ });
+      translateWord(word, reader)
+        .then(() => {
+          dbg(`preheat done for "${word}"`);
+        })
+        .catch(() => {
+          /* ignore */
+        });
     }, PREHEAT_DELAY);
 
     // Popup gate — the user's familiar hoverDelay (default 900 ms).
     // doTranslate will first check D2 cache; if preheat already finished,
     // the popup shows the translation instantly.
-    hoverTimer = win.setTimeout(() => {
-      hoverTimer = null;
-      const hitRange = lastHitRef.get()?.range;
-      doTranslate(activeWinRef.win, reader, word, lastWordRef, contextLineRef, hitRange);
-    }, Math.max(0, getPref("hoverDelay") | 0));
+    hoverTimer = win.setTimeout(
+      () => {
+        hoverTimer = null;
+        const hitRange = lastHitRef.get()?.range;
+        doTranslate(
+          activeWinRef.win,
+          reader,
+          word,
+          lastWordRef,
+          contextLineRef,
+          hitRange,
+        );
+      },
+      Math.max(0, getPref("hoverDelay") | 0),
+    );
   };
 
   // Shared preheat for click & modifier modes: debounce so sweeping past
@@ -426,7 +511,9 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     if (sweepPreheatTimer) win.clearTimeout(sweepPreheatTimer);
     sweepPreheatTimer = win.setTimeout(() => {
       sweepPreheatTimer = null;
-      void translateWord(word, reader).catch(() => { /* ignore */ });
+      void translateWord(word, reader).catch(() => {
+        /* ignore */
+      });
     }, PREHEAT_DELAY);
   };
 
@@ -443,7 +530,8 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     if (!isContentViewerWindow(win)) {
       for (const w of targets) {
         try {
-          (w as any).__hteHighlightSeq = ((w as any).__hteHighlightSeq || 0) + 1;
+          (w as any).__hteHighlightSeq =
+            ((w as any).__hteHighlightSeq || 0) + 1;
           clearHighlight(w);
         } catch {
           /* ignore */
@@ -460,6 +548,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     if (getPref("disableOnSelection")) {
       try {
         if (isSelectingText(ev, activeWinRef.win)) {
+          cancelHoverDelay();
           clearHover(activeWinRef.win);
           return;
         }
@@ -467,12 +556,44 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         /* cross-origin iframe — ignore */
       }
     }
-    onReaderMouseMove(ev, win, reader, lastWordRef, lastHitRef, contextLineRef, schedule, sweepPreheat);
-    if (++moveCount % 50 === 0) {
-      dbg(`mousemove#${moveCount} on ${safeHref(win)}`);
+    // 高频事件只保存最新坐标，每个动画帧最多执行一次取词/定位/渲染。
+    // 直接处理每个 mousemove 会在快速移动时堆积整页消歧和高亮重建任务。
+    const w = win as any;
+    w.__hteLatestMouseEvent = {
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+      buttons: ev.buttons,
+      ctrlKey: ev.ctrlKey,
+      altKey: ev.altKey,
+      shiftKey: ev.shiftKey,
+      metaKey: ev.metaKey,
+      target: ev.target,
+      view: win,
+    };
+    if (!w.__hteMouseRaf) {
+      w.__hteMouseRaf = win.requestAnimationFrame(() => {
+        w.__hteMouseRaf = null;
+        const latest = w.__hteLatestMouseEvent as MouseEvent | undefined;
+        if (!latest) return;
+        onReaderMouseMove(
+          latest,
+          win,
+          reader,
+          lastWordRef,
+          lastHitRef,
+          contextLineRef,
+          schedule,
+          sweepPreheat,
+          cancelHoverDelay,
+        );
+        if (++moveCount % 50 === 0) {
+          dbg(`mousemove-frame#${moveCount} on ${safeHref(win)}`);
+        }
+      });
     }
   };
   const onMouseDown = (ev: MouseEvent) => {
+    cancelHoverDelay();
     // Capture-phase listener: MUST NOT throw or it breaks reader selection.
     try {
       // If the click lands inside our popup, keep the popup (let the button
@@ -490,7 +611,11 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       // Clear hover in ALL monitored windows so no stale popup survives
       // into a selection gesture.
       for (const win of targets) {
-        try { clearHover(win); } catch { /* ignore */ }
+        try {
+          clearHover(win);
+        } catch {
+          /* ignore */
+        }
       }
       lastWord = "";
 
@@ -527,7 +652,8 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       // the popup before its click handler can fire.
       const target = ev.target as HTMLElement | null;
       const popup = activeWinRef.win.document.getElementById(POPUP_ID);
-      const dictPopupUp = activeWinRef.win.document.getElementById(DICT_POPUP_ID);
+      const dictPopupUp =
+        activeWinRef.win.document.getElementById(DICT_POPUP_ID);
       if (
         (popup && target && popup.contains(target)) ||
         (dictPopupUp && target && dictPopupUp.contains(target))
@@ -564,7 +690,14 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         void highlightHit(win, reader, hit, ev.clientX, ev.clientY);
       }
       // Translate immediately (no debounce for click mode).
-      void doTranslate(win, reader, clickWord, lastWordRef, contextLineRef, hit.range);
+      void doTranslate(
+        win,
+        reader,
+        clickWord,
+        lastWordRef,
+        contextLineRef,
+        hit.range,
+      );
     } catch {
       /* suppress */
     }
@@ -573,8 +706,24 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   // translation (not just while holding them during hover).
   const onKeyDown = (ev: KeyboardEvent) => {
     try {
+      if (ev.key === "Escape") {
+        const hasPopup =
+          !!innerWin.document.getElementById(POPUP_ID) ||
+          !!innerWin.document.getElementById(DICT_POPUP_ID);
+        if (hasPopup) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelHoverDelay();
+          clearHover(innerWin);
+          clearHighlight(innerWin);
+          lastHitRef.set(null);
+        }
+        return;
+      }
       if (!getPref("enableHoverTranslate")) return;
       if (getPref("triggerMode") !== "modifier") return;
+      // 仅修饰键自身的 keydown 触发；Ctrl+C / Alt+Tab 等组合键不得查词。
+      if (!["Control", "Alt", "Shift", "Meta"].includes(ev.key)) return;
       const needCtrl = getPref("modifierCtrl");
       const needAlt = getPref("modifierAlt");
       const needShift = getPref("modifierShift");
@@ -599,7 +748,14 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       if (getPref("enableHighlight")) {
         void highlightHit(activeWinRef.win, reader, hit);
       }
-      void doTranslate(activeWinRef.win, reader, modWord, lastWordRef, contextLineRef, hit.range);
+      void doTranslate(
+        activeWinRef.win,
+        reader,
+        modWord,
+        lastWordRef,
+        contextLineRef,
+        hit.range,
+      );
     } catch {
       /* suppress */
     }
@@ -617,7 +773,10 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       const rt = (ev as any)?.relatedTarget as Node | null | undefined;
       if (rt) {
         const doc = (activeWinRef.win as Window | undefined)?.document;
-        if (doc && (rt === doc || rt === doc.documentElement || doc.contains(rt))) {
+        if (
+          doc &&
+          (rt === doc || rt === doc.documentElement || doc.contains(rt))
+        ) {
           return;
         }
       }
@@ -625,10 +784,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       // otherwise moving the pointer off the word instantly hides it and the
       // user cannot click "+生词本". The popup auto-closes via timer or on
       // the next word / selection.
-      if (hoverTimer) {
-        activeWinRef.win.clearTimeout(hoverTimer);
-        hoverTimer = null;
-      }
+      cancelHoverDelay();
       if (preheatTimer) {
         activeWinRef.win.clearTimeout(preheatTimer);
         preheatTimer = null;
@@ -638,13 +794,15 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         sweepPreheatTimer = null;
       }
       // 递增序号使飞行中的 highlightHit 失效,避免其完成后复活已清除的高亮
-      (activeWinRef.win as any).__hteHighlightSeq = ((activeWinRef.win as any).__hteHighlightSeq || 0) + 1;
+      (activeWinRef.win as any).__hteHighlightSeq =
+        ((activeWinRef.win as any).__hteHighlightSeq || 0) + 1;
       clearHighlight(activeWinRef.win);
     } catch {
       /* suppress */
     }
   };
   const onSelectionChange = () => {
+    cancelHoverDelay();
     try {
       // Check all monitored windows — selection may occur in a nested
       // iframe that is not activeWinRef.win.
@@ -685,7 +843,11 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     if (isSdt) applySdtHighlight(win, range);
     const popup = win.document.getElementById(POPUP_ID) as HTMLElement | null;
     if (popup) {
-      try { repositionHoverPopup(win, popup, range, opts); } catch { /* ignore */ }
+      try {
+        repositionHoverPopup(win, popup, range, opts);
+      } catch {
+        /* ignore */
+      }
     }
   };
 
@@ -723,18 +885,30 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       w.__hteScrollRaf = win.requestAnimationFrame(() => {
         w.__hteScrollRaf = null;
         try {
-          const popup = win.document.getElementById(POPUP_ID) as HTMLElement | null;
-          const popupRange = ((popup as any)?.__hteRange as Range | undefined | null) || null;
-          const wordRange = (w.__hteLastRange as Range | null | undefined) || null;
+          const popup = win.document.getElementById(
+            POPUP_ID,
+          ) as HTMLElement | null;
+          const popupRange =
+            ((popup as any)?.__hteRange as Range | undefined | null) || null;
+          const wordRange =
+            (w.__hteLastRange as Range | null | undefined) || null;
           const range = popupRange || wordRange;
           if (!range) return; // 无弹窗且取词状态已断,不复活
           let rect: DOMRect | null = null;
-          try { rect = range.getBoundingClientRect(); } catch { rect = null; }
+          try {
+            rect = range.getBoundingClientRect();
+          } catch {
+            rect = null;
+          }
           const vh = win.innerHeight || 0;
           const vw = win.innerWidth || 0;
-          if (!rect ||
-              rect.bottom < -24 || rect.top > vh + 24 ||
-              rect.right < -24 || rect.left > vw + 24) {
+          if (
+            !rect ||
+            rect.bottom < -24 ||
+            rect.top > vh + 24 ||
+            rect.right < -24 ||
+            rect.left > vw + 24
+          ) {
             clearHover(win); // 锚定词滚出视口:与纯滚动行为一致,整组清除
             return;
           }
@@ -747,8 +921,12 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
           // (textLayer 重建)时 reposition 内部保位返回,下一帧 rAF 重试。
           if (popup && popupRange) {
             try {
-              repositionHoverPopup(win, popup, popupRange, { preferLiveRange: true });
-            } catch { /* ignore */ }
+              repositionHoverPopup(win, popup, popupRange, {
+                preferLiveRange: true,
+              });
+            } catch {
+              /* ignore */
+            }
           }
           // 问题2(2026-08-23):取词状态已断但联动高亮在显示(鼠标悬停弹窗)
           // → 滚动后重渲染 fixed 覆盖层(PDF 模式高亮挂 pageEl absolute
@@ -756,9 +934,13 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
           if (!wordRange && isSDTViewerWindow(win)) {
             remountAnchorHighlight(win);
           }
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       });
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
 
   /**
@@ -785,12 +967,16 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         for (const m of mutations || []) {
           if (m?.attributeName === "data-color-scheme") {
             // 仅当值真的变了才换肤(初始化期可能重复 set 相同值)
-            const cur = w.document?.documentElement?.getAttribute("data-color-scheme");
+            const cur =
+              w.document?.documentElement?.getAttribute("data-color-scheme");
             if (cur && cur !== (w as any).__hteLastColorScheme) {
               (w as any).__hteLastColorScheme = cur;
               themeChanged = true;
             }
-          } else if (m?.attributeName === "style" || m?.attributeName === "class") {
+          } else if (
+            m?.attributeName === "style" ||
+            m?.attributeName === "class"
+          ) {
             layoutChanged = true;
           }
         }
@@ -813,14 +999,18 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
             remountAnchorHighlight(w);
           }, 80);
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     });
     try {
       obs.observe(w.document.documentElement, {
         attributes: true,
         attributeFilter: ["style", "class", "data-color-scheme"],
       });
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     return obs;
   };
 
@@ -829,7 +1019,9 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     if (registeredWins.has(win)) return;
     try {
       injectPopupStyle(win);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     const offs: Array<() => void> = [];
     // 滚动同步:闭包绑定本窗口(修复旧 ev.target→defaultView 在元素级滚动
     // 时取不到窗口的缺陷),capture 同时覆盖 document 与内部容器两级滚动。
@@ -843,32 +1035,83 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       win.addEventListener("keydown", onKeyDown as any, true);
       win.addEventListener("mouseout", onMouseLeave as any, true);
       win.addEventListener("scroll", onWinScroll, true);
-      win.document.addEventListener("selectionchange", onSelectionChange as any);
+      win.document.addEventListener(
+        "selectionchange",
+        onSelectionChange as any,
+      );
     } catch (e) {
       dbg(`register failed on ${safeHref(win)}: ${e}`);
       return;
     }
     offs.push(() => {
-      try { win.removeEventListener("mousemove", onMouseMove as any, true); } catch { /* ignore */ }
-      try { win.removeEventListener("mousedown", onMouseDown as any, true); } catch { /* ignore */ }
-      try { win.removeEventListener("mouseup", onMouseUp as any, true); } catch { /* ignore */ }
-      try { win.removeEventListener("keydown", onKeyDown as any, true); } catch { /* ignore */ }
-      try { win.removeEventListener("mouseout", onMouseLeave as any, true); } catch { /* ignore */ }
-      try { win.removeEventListener("scroll", onWinScroll, true); } catch { /* ignore */ }
+      try {
+        win.removeEventListener("mousemove", onMouseMove as any, true);
+      } catch {
+        /* ignore */
+      }
+      try {
+        win.removeEventListener("mousedown", onMouseDown as any, true);
+      } catch {
+        /* ignore */
+      }
+      try {
+        win.removeEventListener("mouseup", onMouseUp as any, true);
+      } catch {
+        /* ignore */
+      }
+      try {
+        win.removeEventListener("keydown", onKeyDown as any, true);
+      } catch {
+        /* ignore */
+      }
+      try {
+        win.removeEventListener("mouseout", onMouseLeave as any, true);
+      } catch {
+        /* ignore */
+      }
+      try {
+        win.removeEventListener("scroll", onWinScroll, true);
+      } catch {
+        /* ignore */
+      }
       // 取消挂起的 rAF 滚动同步任务,防注销后回调访问已卸载状态
       try {
         if ((win as any).__hteScrollRaf) {
           win.cancelAnimationFrame((win as any).__hteScrollRaf);
           delete (win as any).__hteScrollRaf;
         }
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       try {
-        win.document.removeEventListener("selectionchange", onSelectionChange as any);
-      } catch { /* ignore */ }
+        if ((win as any).__hteMouseRaf) {
+          win.cancelAnimationFrame((win as any).__hteMouseRaf);
+          delete (win as any).__hteMouseRaf;
+        }
+        delete (win as any).__hteLatestMouseEvent;
+      } catch {
+        /* ignore */
+      }
+      try {
+        win.document.removeEventListener(
+          "selectionchange",
+          onSelectionChange as any,
+        );
+      } catch {
+        /* ignore */
+      }
     });
     // 加词/发音快捷键：独立 capture 监听（命中后 activeBtn.click()，不干扰现有 onKeyDown）。
-    try { offs.push(installAddWordShortcut(win)); } catch { /* ignore */ }
-    try { offs.push(installPronunciationShortcut(win)); } catch { /* ignore */ }
+    try {
+      offs.push(installAddWordShortcut(win));
+    } catch {
+      /* ignore */
+    }
+    try {
+      offs.push(installPronunciationShortcut(win));
+    } catch {
+      /* ignore */
+    }
     // Zotero 10 阅读模式(SDT)：观察 <html> 的 style/class/data-color-scheme
     // 变化 → 缩放重渲染高亮 + 亮暗切换实时换肤(问题1/2/3 修复)。
     if (isSDTViewerWindow(win)) {
@@ -876,12 +1119,21 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         const obs = makeSdtAttrObserver(win);
         try {
           (win as any).__hteLastColorScheme =
-            win.document?.documentElement?.getAttribute("data-color-scheme") || "";
-        } catch { /* ignore */ }
+            win.document?.documentElement?.getAttribute("data-color-scheme") ||
+            "";
+        } catch {
+          /* ignore */
+        }
         offs.push(() => {
-          try { obs.disconnect(); } catch { /* ignore */ }
+          try {
+            obs.disconnect();
+          } catch {
+            /* ignore */
+          }
         });
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     registeredWins.add(win);
     winCleanups.set(win, offs);
@@ -894,13 +1146,20 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     const offs = winCleanups.get(win);
     if (offs) {
       for (const off of offs) {
-        try { off(); } catch { /* ignore */ }
+        try {
+          off();
+        } catch {
+          /* ignore */
+        }
       }
     }
     winCleanups.delete(win);
     try {
       clearHover(win);
-    } catch { /* ignore */ }
+      disconnectHighlightObserver(win);
+    } catch {
+      /* ignore */
+    }
   };
 
   /** 重新收集窗口并增量注册/注销(阅读模式 iframe 动态增删时调用)。 */
@@ -915,7 +1174,10 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     let changed = next.length !== targets.length;
     if (!changed) {
       for (const w of targets) {
-        if (!nextSet.has(w)) { changed = true; break; }
+        if (!nextSet.has(w)) {
+          changed = true;
+          break;
+        }
       }
     }
     if (!changed) return; // 窗口集合无变化,零开销
@@ -948,24 +1210,34 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
             registerWin(w);
             added = true;
           }
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
       return added;
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     return false;
   };
   try {
     if (tryRegisterSdtViews()) refreshTargets();
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   let sdtPollTimer: number | null = null;
   try {
     sdtPollTimer =
       (innerWin as any).setInterval?.(() => {
         try {
           if (tryRegisterSdtViews()) refreshTargets();
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }, 500) ?? null;
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   // 观察 reader.html 的 iframe 增删(阅读模式切换 / 文档重建)。
   // 400ms 去抖;refreshTargets 内部做集合对比,窗口无变化时零开销。
@@ -983,14 +1255,17 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       });
       winObserver.observe(body, { childList: true, subtree: true });
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   // ── scalechange reflow:缩放变化时用 C 字符 rect 重算高亮 + 重定位弹窗 ──
   // 参考 sentence-translator 的 reflow 机制,消除缩放后高亮/弹窗漂移。
   const onScaleChange = () => {
     try {
       const win = activeWinRef.win;
-      const located = (win as any).__hteLastLocated as LocatedWord | null | undefined;
+      const located = (win as any).__hteLastLocated as
+        LocatedWord | null | undefined;
       const range = (win as any).__hteLastRange as Range | null | undefined;
       if (!located || !range) {
         // 问题2(2026-08-23):取词状态已断但联动高亮在显示(鼠标悬停弹窗)
@@ -1004,9 +1279,13 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       if (popup) {
         try {
           repositionHoverPopup(win, popup, range);
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   let scaleEventBus: any = null;
   let scaleRetryTimer: number | null = null;
@@ -1026,7 +1305,9 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       tlrDebounceTimer = win.setTimeout(() => {
         tlrDebounceTimer = null;
         try {
-          const popup = win.document.getElementById(POPUP_ID) as HTMLElement | null;
+          const popup = win.document.getElementById(
+            POPUP_ID,
+          ) as HTMLElement | null;
           if (!popup) return;
           repositionHoverPopup(
             win,
@@ -1036,9 +1317,13 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
           // 问题2配套:textLayer 重建完成后联动高亮若在显示也需重挂
           // (旧高亮已被 replaceChildren 清掉)。
           remountAnchorHighlight(win);
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }, 60);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   // v0.3.5 加固:documentinit(文档初始化/替换)时清空本 reader 的页缓存,
   // 防御「同 reader 换文档」的旧缓存残留(双层 key 已防 iframe 重建场景,
@@ -1046,7 +1331,9 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   const onDocInit = () => {
     try {
       clearPageBundleCache(reader);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   const tryRegisterScale = () => {
     try {
@@ -1062,11 +1349,13 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       } else {
         // viewer iframe 可能尚未就绪,延迟重试(attach 时 iframe 常未加载完)
         dbg(`scalechange register retry: no eventBus yet (app=${!!app})`);
-        scaleRetryTimer = (innerWin as any).setTimeout?.(tryRegisterScale, 1000) ?? null;
+        scaleRetryTimer =
+          (innerWin as any).setTimeout?.(tryRegisterScale, 1000) ?? null;
       }
     } catch (e) {
       dbg(`scalechange register error: ${e}`);
-      scaleRetryTimer = (innerWin as any).setTimeout?.(tryRegisterScale, 1000) ?? null;
+      scaleRetryTimer =
+        (innerWin as any).setTimeout?.(tryRegisterScale, 1000) ?? null;
     }
   };
   tryRegisterScale();
@@ -1082,8 +1371,12 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
           (innerWin as any).clearTimeout?.(tlrDebounceTimer);
           tlrDebounceTimer = null;
         }
-      } catch { /* ignore */ }
-    } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
+    } catch {
+      /* ignore */
+    }
     try {
       if (scaleEventBus?.off) {
         scaleEventBus.off("scalechanging", onScaleChange);
@@ -1091,20 +1384,32 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         scaleEventBus.off("textlayerrendered", onTextLayerRendered);
         scaleEventBus.off("documentinit", onDocInit);
       }
-    } catch { /* ignore */ }
-    try {
-      clearPageBundleCache(reader);
-    } catch { /* ignore */ }
-    try {
-      if (hoverTimer) activeWinRef.win.clearTimeout(hoverTimer);
     } catch {
       /* ignore */
     }
+    try {
+      clearPageBundleCache(reader);
+    } catch {
+      /* ignore */
+    }
+    cancelHoverDelay();
     try {
       if (preheatTimer) activeWinRef.win.clearTimeout(preheatTimer);
     } catch {
       /* ignore */
     }
+    try {
+      if (sweepPreheatTimer) activeWinRef.win.clearTimeout(sweepPreheatTimer);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (sdtAttrTimer) activeWinRef.win.clearTimeout(sdtAttrTimer);
+    } catch {
+      /* ignore */
+    }
+    sweepPreheatTimer = null;
+    sdtAttrTimer = null;
     hoverTimer = null;
     preheatTimer = null;
     // 断开阅读模式窗口观察器(防泄漏)
@@ -1113,13 +1418,17 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         winObserver.disconnect();
         winObserver = null;
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     try {
       if (winObserverTimer != null) {
         innerWin.clearTimeout(winObserverTimer);
         winObserverTimer = null;
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     // (旧 sdtScrollTimer 清理已移除:滚动同步改为 per-window rAF,
     //  由上方 unregisterWin → offs 统一取消,见 registerWin 内清理分支)
     // 清理阅读模式 SDT 轮询注册定时器
@@ -1128,23 +1437,27 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         (innerWin as any).clearInterval?.(sdtPollTimer);
         sdtPollTimer = null;
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     // 注销全部已注册窗口(移除监听 + 清残留高亮/弹窗)
     for (const win of [...registeredWins]) {
       try {
         unregisterWin(win);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     registeredWins.clear();
     winCleanups.clear();
-    // 高亮自愈:断开观察器(清理资源,防泄漏)
-    try {
-      disconnectHighlightObserver();
-    } catch { /* ignore */ }
+    // 各窗口已在 unregisterWin 中分别断开；不能在这里清空全局 Map，
+    // 否则关闭一个 Reader 会移除其他 Reader 的高亮自愈观察器。
     try {
       delete (innerWin as any).__hteLastLocated;
       delete (innerWin as any).__hteLastRange;
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
 
   attached.set(reader, { innerWin, cleanup });
@@ -1152,7 +1465,9 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     // 插件已禁用（cleanupAll 已执行）→ 立即清理本次附加的监听并放弃记录
     try {
       cleanup();
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     attached.delete(reader);
   }
 }
@@ -1227,7 +1542,16 @@ function isSDTViewerWindow(win: Window): boolean {
 
 /** 内容渲染窗口(PDF viewer iframe 或 SDT 阅读模式 iframe)——取词/高亮目标。 */
 function isContentViewerWindow(win: Window): boolean {
-  return isPdfViewerWindow(win) || isSDTViewerWindow(win);
+  try {
+    // 内容 iframe 一旦初始化完成，其类型在生命周期内保持稳定。仅缓存
+    // true，加载早期的 false 不缓存，避免永远错过后插入的 textLayer。
+    if ((win as any).__hteIsContentViewer === true) return true;
+    const result = isPdfViewerWindow(win) || isSDTViewerWindow(win);
+    if (result) (win as any).__hteIsContentViewer = true;
+    return result;
+  } catch {
+    return false;
+  }
 }
 
 /** Diagnostic logger that bypasses ztoolkit's production console disable. */
@@ -1246,10 +1570,14 @@ function onReaderMouseMove(
   innerWin: Window,
   reader: _ZoteroTypes.ReaderInstance,
   lastWordRef: { get: () => string; set: (v: string) => void },
-  lastHitRef: { get: () => { word: string; range: Range } | null; set: (v: { word: string; range: Range } | null) => void },
+  lastHitRef: {
+    get: () => { word: string; range: Range } | null;
+    set: (v: { word: string; range: Range } | null) => void;
+  },
   contextLineRef: { get: () => string; set: (v: string) => void },
   schedule: (word: string) => void,
   sweepPreheat: ((word: string) => void) | null,
+  cancelPendingHover: () => void,
 ) {
   // Never let an error in hover handling propagate to the reader's event
   // pipeline (could affect other listeners / pdf.js internals).
@@ -1258,6 +1586,7 @@ function onReaderMouseMove(
     const highlightEnabled = getPref("enableHighlight");
     // Both disabled → nothing to do.
     if (!hoverEnabled && !highlightEnabled) {
+      cancelPendingHover();
       clearHover(innerWin);
       return;
     }
@@ -1268,6 +1597,7 @@ function onReaderMouseMove(
     // selection are NOT "selecting" (no button pressed) → annotated text stays
     // hoverable.
     if (getPref("disableOnSelection") && isSelectingText(ev, innerWin)) {
+      cancelPendingHover();
       clearHover(innerWin);
       return;
     }
@@ -1279,20 +1609,28 @@ function onReaderMouseMove(
       getPref("disableOnSelection") &&
       (isSelectionPopupActive(innerWin) || isTranslatePopupVisible(innerWin));
 
-    const hit = getWordAtPoint(innerWin.document, ev.clientX, ev.clientY);
+    let inPopupZone = false;
+    try {
+      inPopupZone = !!(ev.target as Element)?.closest?.(
+        `#${POPUP_ID}, #${DICT_POPUP_ID}`,
+      );
+    } catch {
+      /* ignore */
+    }
+    // 指针在插件弹窗内时无需执行 caret 取词及 annotation layer 的临时
+    // pointer-events 改写；这本是纯 UI 悬停，不应支付 PDF 定位成本。
+    const hit = inPopupZone
+      ? null
+      : getWordAtPoint(innerWin.document, ev.clientX, ev.clientY);
     // v0.4.x(2026-08-23 问题2配套):指针在翻译弹窗内时按"锚定区"处理 ——
     // 弹窗 z-index 最大,caretPositionFromPoint 要么命中弹窗自身文本
     // (英文原词行),要么落在 padding/空白处返回 null;两种情况都不应触发
     // 离词清除,否则联动高亮(bindPopupAnchorHighlight 挂载后)会被后续
     // mousemove 立即清掉(诊断日志实证:+150ms alive=0)。视觉由联动高亮接管。
-    let inPopupZone = false;
-    try {
-      inPopupZone = !!((ev.target as Element)?.closest?.(
-        `#${POPUP_ID}, #${DICT_POPUP_ID}`,
-      ));
-    } catch { /* ignore */ }
     const hitInPopup =
-      !!hit && !inPopupZone && (() => {
+      !!hit &&
+      !inPopupZone &&
+      (() => {
         try {
           return !!hit.range.startContainer?.parentElement?.closest?.(
             `#${POPUP_ID}, #${DICT_POPUP_ID}`,
@@ -1306,10 +1644,16 @@ function onReaderMouseMove(
       // 处 caret 取不到词 → hit=null。若上一帧 C 定位有效且鼠标仍在该词
       // 的高亮区域(两块 rect 的外包矩形)内,保留高亮,避免跨行词移动时
       // 高亮闪烁/消失(点击翻译走独立路径,不受影响)。
-      if (!shouldKeepHighlightInGap(innerWin, ev.clientX, ev.clientY)) {
+      if (
+        !inPopupZone &&
+        !hitInPopup &&
+        !shouldKeepHighlightInGap(innerWin, ev.clientX, ev.clientY)
+      ) {
+        cancelPendingHover();
         // Moved off a word — clear highlight but keep popup (timer closes it).
         // 递增序号使飞行中的 highlightHit 失效,避免其完成后复活已清除的高亮。
-        (innerWin as any).__hteHighlightSeq = ((innerWin as any).__hteHighlightSeq || 0) + 1;
+        (innerWin as any).__hteHighlightSeq =
+          ((innerWin as any).__hteHighlightSeq || 0) + 1;
         // 问题2配套:指针在弹窗锚定区内时不清高亮 —— 视觉由联动高亮接管
         // (覆盖 hit=null 空白区与命中弹窗内文本两种情况)。
         if (!inPopupZone && !hitInPopup) {
@@ -1343,12 +1687,18 @@ function onReaderMouseMove(
         // Find start of sentence — walk back from word to delimiter
         let sStart = 0;
         for (let i = wStart - 1; i >= 0; i--) {
-          if (".!?\n".includes(fullText[i])) { sStart = i + 1; break; }
+          if (".!?\n".includes(fullText[i])) {
+            sStart = i + 1;
+            break;
+          }
         }
         // Find end of sentence — walk forward from word to delimiter
         let sEnd = fullText.length;
         for (let i = wEnd; i < fullText.length; i++) {
-          if (".!?\n".includes(fullText[i])) { sEnd = i + 1; break; }
+          if (".!?\n".includes(fullText[i])) {
+            sEnd = i + 1;
+            break;
+          }
         }
         contextLineRef.set(fullText.slice(sStart, sEnd).trim());
       }
@@ -1358,23 +1708,56 @@ function onReaderMouseMove(
 
     // Highlight is INDEPENDENT of the hover-translate master switch.
     if (highlightEnabled) {
-      // C 通道优先(字符 rect 精确),A 通道(range)兜底——渐进增强
-      // Bug B 修复点2(C 通道校正):DOM 取到半截词(textLayer 连字/span 拆分)
-      // 但 C 通道定位到完整词时,用 located.word 校正翻译词——翻译不再只取
-      // 半个词。仅当用户仍停留在该词上(lastWordRef 未变)才校正,避免快速
-      // 滑过多个词时错误触发。schedule 内部 debounce 会取消旧 timer,
-      // 校正词重新计时,用户无感。
-      void highlightHit(innerWin, reader, hit, ev.clientX, ev.clientY).then(
-        (located) => {
-          if (located?.word && lastWordRef.get() === expandedWord) {
-            const corrected = expandLigatures(located.word);
-            if (corrected && corrected !== expandedWord) {
-              lastWordRef.set(corrected);
-              schedule(corrected);
-            }
-          }
-        },
+      const w = innerWin as any;
+      const applied = w.__hteLastAppliedHit as
+        { word: string; range: Range } | null | undefined;
+      const pending = w.__htePendingHighlightHit as
+        { word: string; range: Range } | null | undefined;
+      const reuseApplied = !!(
+        applied &&
+        isSameWordInstance(hit, applied) &&
+        (isSDTViewerWindow(innerWin)
+          ? w.__hteLastRange
+          : w.__hteCachedC?.located)
       );
+      const samePending = !!(
+        pending &&
+        isSameWordInstance(hit, pending) &&
+        w.__htePendingHighlightSeq === w.__hteHighlightSeq
+      );
+      // 同一 DOM 词实例内移动不需要再次执行整页匹配；定位中的同一词也只
+      // 合并仍有效的任务。离词会使 seq 过期，重新进入同词必须允许新任务。
+      if (!reuseApplied && !samePending) {
+        w.__htePendingHighlightHit = hit;
+        const highlightPromise = highlightHit(
+          innerWin,
+          reader,
+          hit,
+          ev.clientX,
+          ev.clientY,
+        );
+        // highlightHit 在首个 await 前同步分配 seq；记录它供后续同词事件判断。
+        w.__htePendingHighlightSeq = w.__hteHighlightSeq;
+        void highlightPromise
+          .then((located) => {
+            if (located?.word && lastWordRef.get() === expandedWord) {
+              const corrected = expandLigatures(located.word);
+              if (corrected && corrected !== expandedWord) {
+                lastWordRef.set(corrected);
+                schedule(corrected);
+              }
+            }
+          })
+          .catch(() => {
+            /* 高亮失败不影响 Reader 事件链 */
+          })
+          .finally(() => {
+            if (w.__htePendingHighlightHit === hit) {
+              w.__htePendingHighlightHit = null;
+              w.__htePendingHighlightSeq = null;
+            }
+          });
+      }
     } else {
       clearHighlight(innerWin);
     }
@@ -1420,7 +1803,10 @@ function onReaderMouseMove(
     }
 
     // If still on the same word and popup is already shown, do nothing.
-    if (expandedWord === lastWordRef.get() && popupShown(innerWin, expandedWord)) {
+    if (
+      expandedWord === lastWordRef.get() &&
+      popupShown(innerWin, expandedWord)
+    ) {
       return;
     }
     lastWordRef.set(expandedWord);
@@ -1432,9 +1818,9 @@ function onReaderMouseMove(
 }
 
 function popupShown(innerWin: Window, word: string): boolean {
-  const existing = innerWin.document.getElementById(POPUP_ID) as
-    | HTMLElement
-    | null;
+  const existing = innerWin.document.getElementById(
+    POPUP_ID,
+  ) as HTMLElement | null;
   return !!existing && existing.dataset.word === word;
 }
 
@@ -1472,13 +1858,17 @@ function findSelectionPopupEl(win: Window): HTMLElement | null {
       const doc = w.document;
       if (!doc) continue;
       // 1) 普通 DOM
-      const direct = doc.querySelector(".selection-popup") as HTMLElement | null;
+      const direct = doc.querySelector(
+        ".selection-popup",
+      ) as HTMLElement | null;
       if (direct) return direct;
       // 2) #annotation-overlay 的 shadow DOM
       const overlay = doc.getElementById("annotation-overlay");
       const shadow = overlay ? (overlay as any).shadowRoot : null;
       if (shadow) {
-        const popup = shadow.querySelector(".selection-popup") as HTMLElement | null;
+        const popup = shadow.querySelector(
+          ".selection-popup",
+        ) as HTMLElement | null;
         if (popup) return popup;
       }
     } catch {
@@ -1599,7 +1989,9 @@ function getWordAtPoint(
     // 穿透 open shadow root（标注矩形的显式 auto 必须逐个覆盖）
     try {
       el.shadowRoot?.querySelectorAll<HTMLElement>("*").forEach(suppress);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   layers.forEach(suppress);
   let cp: any = null;
@@ -1611,7 +2003,9 @@ function getWordAtPoint(
     for (let i = disabled.length - 1; i >= 0; i--) {
       try {
         disabled[i].style.pointerEvents = prevPE[i];
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
   }
   if (!cp || !cp.offsetNode) return null;
@@ -1686,7 +2080,10 @@ function getWordAtPoint(
               const nextNode = nextSpan.firstChild;
               if (nextNode && nextNode.nodeType === 3) {
                 // 偏移需加回前导空白数(trimmed 是去空白后的,节点偏移是原始的)
-                range.setEnd(nextNode, Math.min(rawNext.length, nextWr.end + leadSpaces));
+                range.setEnd(
+                  nextNode,
+                  Math.min(rawNext.length, nextWr.end + leadSpaces),
+                );
               }
             }
           }
@@ -1702,17 +2099,11 @@ function getWordAtPoint(
     // 此前条件 text[wr.end]==="-" 过宽——词内连字符词(state-of-the-art)
     // 恰好位于行尾时,caret 在前半段会误触发重组,把前半段与下一行首词
     // 拼接 → consistency check 失败 → 整个 hit 被丢弃 → 不高亮不翻译。
-    if (
-      !crossLine &&
-      wr.end === text.length - 1 &&
-      text[wr.end] === "-"
-    ) {
+    if (!crossLine && wr.end === text.length - 1 && text[wr.end] === "-") {
       const span = node.parentElement;
       const nextEl = span?.nextElementSibling;
       const nextNext = nextEl?.nextElementSibling;
-      if (
-        nextEl && (nextEl as HTMLElement).tagName === "BR" && nextNext
-      ) {
+      if (nextEl && (nextEl as HTMLElement).tagName === "BR" && nextNext) {
         const trimmed = (nextNext.textContent || "").replace(/^\s+/, "");
         if (trimmed && isWordChar(trimmed[0])) {
           const nextWr = wordRangeAtOffset(trimmed, 0);
@@ -1732,9 +2123,7 @@ function getWordAtPoint(
       const span = node.parentElement;
       const prevEl = span?.previousElementSibling;
       const prevPrev = prevEl?.previousElementSibling;
-      if (
-        prevEl && (prevEl as HTMLElement).tagName === "BR" && prevPrev
-      ) {
+      if (prevEl && (prevEl as HTMLElement).tagName === "BR" && prevPrev) {
         const prevText = (prevPrev.textContent || "").replace(/\s+$/, "");
         if (prevText.endsWith("-")) {
           const prevWr = wordRangeAtOffset(
@@ -1838,10 +2227,16 @@ function mergeViewportRects(
     if (row) row.rects.push(r);
     else rows.push({ top: midY, rects: [r] });
   }
-  const out: { left: number; top: number; width: number; height: number }[] = [];
+  const out: { left: number; top: number; width: number; height: number }[] =
+    [];
   for (const row of rows) {
     const sorted = row.rects.slice().sort((a, b) => a.left - b.left);
-    let cur: { left: number; top: number; width: number; height: number } | null = null;
+    let cur: {
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+    } | null = null;
     for (const r of sorted) {
       if (cur) {
         const gap = r.left - (cur.left + cur.width);
@@ -1892,18 +2287,29 @@ function mountLocatedHighlight(innerWin: Window, located: LocatedWord) {
     if (pageEl) {
       el.style.cssText = [
         "position:absolute",
-        `left:${r.left}px`, `top:${r.top}px`,
-        `width:${r.width}px`, `height:${r.height}px`,
-        `background:${bg}`, "border-radius:2px",
-        "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
+        `left:${r.left}px`,
+        `top:${r.top}px`,
+        `width:${r.width}px`,
+        `height:${r.height}px`,
+        `background:${bg}`,
+        "border-radius:2px",
+        "pointer-events:none",
+        "z-index:20",
+        `mix-blend-mode:${blend}`,
       ].join(";");
       pageEl.appendChild(el);
     } else {
       el.style.cssText = [
-        "position:fixed", `left:${r.left}px`, `top:${r.top}px`,
-        `width:${r.width}px`, `height:${r.height}px`,
-        `background:${bg}`, "border-radius:2px",
-        "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
+        "position:fixed",
+        `left:${r.left}px`,
+        `top:${r.top}px`,
+        `width:${r.width}px`,
+        `height:${r.height}px`,
+        `background:${bg}`,
+        "border-radius:2px",
+        "pointer-events:none",
+        "z-index:20",
+        `mix-blend-mode:${blend}`,
       ].join(";");
       doc.body?.appendChild(el);
     }
@@ -1927,26 +2333,35 @@ function mountRangeHighlight(innerWin: Window, range: Range): boolean {
     const bg = dark ? toTranslucent(color, 0.4) : color;
     const pageEl = findPageElement(range.startContainer);
     if (!pageEl) {
-      // SDT 阅读模式:fixed 覆盖层锚定 iframe 视口
-      const rect = range.getBoundingClientRect();
-      if (!rect || (rect.width === 0 && rect.height === 0)) return false;
-      const el = doc.createElement("div");
-      el.className = HIGHLIGHT_CLASS;
-      // zoom:normal(同 applySdtHighlight):SDT 规则
-      // body > :not(#annotation-overlay) { zoom:var(--scale,1) } 会命中本
-      // 覆盖层,r.left/top 已是视觉坐标(含缩放),再被放大即双重缩放错位。
-      el.style.cssText = [
-        "position:fixed",
-        "zoom:normal",
-        `left:${rect.left}px`, `top:${rect.top}px`,
-        `width:${rect.width}px`, `height:${rect.height}px`,
-        `background:${bg}`, "border-radius:2px",
-        "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
-      ].join(";");
-      doc.body?.appendChild(el);
-      (innerWin as any).__hteLastMountDoc = doc;
-      (innerWin as any).__hteLastMountPageEl = null;
-      return true;
+      // SDT/无 pageEl：逐段使用 getClientRects，跨行词不能用 union 外包矩形，
+      // 否则会把两行之间的整片空白也涂成高亮。
+      let mounted = false;
+      for (const rect of Array.from(rects)) {
+        if (rect.width === 0 && rect.height === 0) continue;
+        const el = doc.createElement("div");
+        el.className = HIGHLIGHT_CLASS;
+        // getClientRects 已含 SDT zoom，必须抵消 body 的继承缩放。
+        el.style.cssText = [
+          "position:fixed",
+          "zoom:normal",
+          `left:${rect.left}px`,
+          `top:${rect.top}px`,
+          `width:${rect.width}px`,
+          `height:${rect.height}px`,
+          `background:${bg}`,
+          "border-radius:2px",
+          "pointer-events:none",
+          "z-index:20",
+          `mix-blend-mode:${blend}`,
+        ].join(";");
+        doc.body?.appendChild(el);
+        mounted = true;
+      }
+      if (mounted) {
+        (innerWin as any).__hteLastMountDoc = doc;
+        (innerWin as any).__hteLastMountPageEl = null;
+      }
+      return mounted;
     }
     const pageRect = pageEl.getBoundingClientRect();
     let mounted = false;
@@ -1958,9 +2373,13 @@ function mountRangeHighlight(innerWin: Window, range: Range): boolean {
         "position:absolute",
         `left:${r.left - pageRect.left}px`,
         `top:${r.top - pageRect.top}px`,
-        `width:${r.width}px`, `height:${r.height}px`,
-        `background:${bg}`, "border-radius:2px",
-        "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
+        `width:${r.width}px`,
+        `height:${r.height}px`,
+        `background:${bg}`,
+        "border-radius:2px",
+        "pointer-events:none",
+        "z-index:20",
+        `mix-blend-mode:${blend}`,
       ].join(";");
       pageEl.appendChild(el);
       mounted = true;
@@ -2022,10 +2441,15 @@ function applyHighlight(
     overlay.id = HIGHLIGHT_OVERLAY_ID;
     overlay.style.cssText = [
       "position:fixed",
-      `left:${rect.left}px`, `top:${rect.top}px`,
-      `width:${rect.width}px`, `height:${rect.height}px`,
-      `background:${bg}`, "border-radius:2px",
-      "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
+      `left:${rect.left}px`,
+      `top:${rect.top}px`,
+      `width:${rect.width}px`,
+      `height:${rect.height}px`,
+      `background:${bg}`,
+      "border-radius:2px",
+      "pointer-events:none",
+      "z-index:20",
+      `mix-blend-mode:${blend}`,
     ].join(";");
     doc.body?.appendChild(overlay);
     (innerWin as any).__hteLastMountDoc = doc;
@@ -2043,10 +2467,15 @@ function applyHighlight(
     el.className = HIGHLIGHT_CLASS;
     el.style.cssText = [
       "position:absolute",
-      `left:${r.left - pageRect.left}px`, `top:${r.top - pageRect.top}px`,
-      `width:${r.width}px`, `height:${r.height}px`,
-      `background:${bg}`, "border-radius:2px",
-      "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
+      `left:${r.left - pageRect.left}px`,
+      `top:${r.top - pageRect.top}px`,
+      `width:${r.width}px`,
+      `height:${r.height}px`,
+      `background:${bg}`,
+      "border-radius:2px",
+      "pointer-events:none",
+      "z-index:20",
+      `mix-blend-mode:${blend}`,
     ].join(";");
     pageEl.appendChild(el);
   }
@@ -2087,10 +2516,15 @@ function applySdtHighlight(innerWin: Window, range: Range) {
     el.style.cssText = [
       "position:fixed",
       "zoom:normal",
-      `left:${r.left}px`, `top:${r.top}px`,
-      `width:${r.width}px`, `height:${r.height}px`,
-      `background:${bg}`, "border-radius:2px",
-      "pointer-events:none", "z-index:20", `mix-blend-mode:${blend}`,
+      `left:${r.left}px`,
+      `top:${r.top}px`,
+      `width:${r.width}px`,
+      `height:${r.height}px`,
+      `background:${bg}`,
+      "border-radius:2px",
+      "pointer-events:none",
+      "z-index:20",
+      `mix-blend-mode:${blend}`,
     ].join(";");
     doc.body?.appendChild(el);
   }
@@ -2159,6 +2593,7 @@ async function highlightHit(
     (innerWin as any).__hteLastLocated = null;
     (innerWin as any).__hteCachedC = null;
     applySdtHighlight(innerWin, hit.range);
+    (innerWin as any).__hteLastAppliedHit = hit;
     return null;
   }
 
@@ -2197,14 +2632,20 @@ async function highlightHit(
 
   if (located) {
     // C 通道成功 → 更新锁定缓存并渲染 C(精确)
-    (innerWin as any).__hteCachedC = { word: hit.word, range: hit.range, located };
+    (innerWin as any).__hteCachedC = {
+      word: hit.word,
+      range: hit.range,
+      located,
+    };
     applyHighlight(innerWin, hit.range, located);
+    (innerWin as any).__hteLastAppliedHit = hit;
     return located;
   }
 
   // C 通道失败 → 查锁定缓存:同一词实例则沿用上次 C,不回退 A
   try {
-    const cached = (innerWin as any).__hteCachedC as CachedCHit | null | undefined;
+    const cached = (innerWin as any).__hteCachedC as
+      CachedCHit | null | undefined;
     if (
       cached &&
       cached.range &&
@@ -2213,9 +2654,12 @@ async function highlightHit(
     ) {
       (innerWin as any).__hteLastLocated = cached.located;
       applyHighlight(innerWin, hit.range, cached.located);
+      (innerWin as any).__hteLastAppliedHit = hit;
       return cached.located;
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 
   // ── 2026-08-12 隐藏 A 通道高亮 ──
   // 无缓存 / 换词且 C 定位失败 → 【不再渲染 A 通道】(range.getClientRects,
@@ -2234,12 +2678,17 @@ async function highlightHit(
  * 解析失败时原样返回。用于夜间模式下高亮改为半透明覆盖层，
  * 保证白色文字透过高亮依然可读。
  */
-function toTranslucent(color: string, alpha: number): string {  const c = color.trim();
+function toTranslucent(color: string, alpha: number): string {
+  const c = color.trim();
   // hex: #rgb / #rrggbb
   const hex = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
   if (hex) {
     let h = hex[1];
-    if (h.length === 3) h = h.split("").map((x) => x + x).join("");
+    if (h.length === 3)
+      h = h
+        .split("")
+        .map((x) => x + x)
+        .join("");
     const r = parseInt(h.slice(0, 2), 16);
     const g = parseInt(h.slice(2, 4), 16);
     const b = parseInt(h.slice(4, 6), 16);
@@ -2259,7 +2708,10 @@ function toTranslucent(color: string, alpha: number): string {  const c = color.
  *  且每次 clearHighlight 遍历全部历史文档 querySelectorAll 造成浪费。 */
 function lastHighlightDoc(innerWin: Window): Document | null {
   try {
-    return (innerWin as any).__hteLastMountDoc as Document | null | undefined ?? null;
+    return (
+      ((innerWin as any).__hteLastMountDoc as Document | null | undefined) ??
+      null
+    );
   } catch {
     return null;
   }
@@ -2278,7 +2730,8 @@ function shouldKeepHighlightInGap(
   clientY: number,
 ): boolean {
   try {
-    const located = (innerWin as any).__hteLastLocated as LocatedWord | null | undefined;
+    const located = (innerWin as any).__hteLastLocated as
+      LocatedWord | null | undefined;
     if (!located || !located.bundle || !located.rects?.length) return false;
     const { rects: vp, pageEl } = pdfRectsToViewport(
       innerWin,
@@ -2340,10 +2793,13 @@ function shouldKeepHighlightInGap(
  * 不维护全局历史 Set(内存只增不减)。
  */
 function clearHighlight(innerWin: Window) {
+  (innerWin as any).__hteLastAppliedHit = null;
   const docs = new Set<Document>();
   try {
     docs.add(innerWin.document);
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   const last = lastHighlightDoc(innerWin);
   if (last && last !== innerWin.document) docs.add(last);
   for (const d of docs) {
@@ -2352,7 +2808,9 @@ function clearHighlight(innerWin: Window) {
       const oldEl = d.getElementById(HIGHLIGHT_OVERLAY_ID);
       for (const el of els) el.remove();
       if (oldEl) oldEl.remove();
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
 }
 
@@ -2373,55 +2831,71 @@ function clearHighlight(innerWin: Window) {
  *  5. 生命周期：applyHighlight 挂载时记录 pageEl 并迁移观察目标，
  *     cleanup 统一断开。
  */
-let _highlightObserver: MutationObserver | null = null;
-let _highlightObserverPage: HTMLElement | null = null;
-let _healDebounceTimer: number | null = null;
-let _isHealing = false;
+interface HighlightObserverState {
+  observer: MutationObserver | null;
+  page: HTMLElement | null;
+  timer: number | null;
+  healing: boolean;
+}
+// 每个 iframe/window 独立持有观察器，避免多个 Reader 互相断开或误清理。
+const highlightObservers = new Map<Window, HighlightObserverState>();
 
 /** 断开高亮自愈观察器（cleanup / 观察目标迁移时调用）。 */
-function disconnectHighlightObserver() {
+function disconnectHighlightObserver(innerWin: Window) {
+  const state = highlightObservers.get(innerWin);
+  if (!state) return;
   try {
-    _highlightObserver?.disconnect();
-  } catch { /* ignore */ }
-  _highlightObserver = null;
-  _highlightObserverPage = null;
-  if (_healDebounceTimer != null) {
-    try {
-      const win = Zotero.getMainWindow();
-      win.clearTimeout(_healDebounceTimer);
-    } catch { /* ignore */ }
-    _healDebounceTimer = null;
+    state.observer?.disconnect();
+  } catch {
+    /* ignore */
   }
+  if (state.timer != null) {
+    try {
+      innerWin.clearTimeout(state.timer);
+    } catch {
+      /* ignore */
+    }
+  }
+  highlightObservers.delete(innerWin);
 }
 
 /** 观察 pageEl（高亮挂载处）。换页时 pageEl 变化 → 迁移观察目标。 */
 function observeHighlightPage(innerWin: Window, pageEl: HTMLElement | null) {
   try {
-    if (_highlightObserverPage === pageEl) return;
-    disconnectHighlightObserver();
-    _highlightObserverPage = pageEl;
+    if (highlightObservers.get(innerWin)?.page === pageEl) return;
+    disconnectHighlightObserver(innerWin);
     if (!pageEl || typeof MutationObserver === "undefined") return;
-    _highlightObserver = new MutationObserver(() => {
+    const state: HighlightObserverState = {
+      observer: null,
+      page: pageEl,
+      timer: null,
+      healing: false,
+    };
+    state.observer = new MutationObserver(() => {
       try {
         // 快速短路：用户不在词上（lastRange 已清）→ 无需自愈
         if (!(innerWin as any).__hteLastRange) return;
-        if (_healDebounceTimer != null) {
-          innerWin.clearTimeout(_healDebounceTimer);
-        }
-        _healDebounceTimer = innerWin.setTimeout(() => {
-          _healDebounceTimer = null;
+        if (state.timer != null) innerWin.clearTimeout(state.timer);
+        state.timer = innerWin.setTimeout(() => {
+          state.timer = null;
           healHighlight(innerWin);
         }, 80);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     });
-    _highlightObserver.observe(pageEl, { childList: true, subtree: true });
-  } catch { /* ignore */ }
+    highlightObservers.set(innerWin, state);
+    state.observer.observe(pageEl, { childList: true, subtree: true });
+  } catch {
+    /* ignore */
+  }
 }
 
 /** 自愈：DOM 无高亮但缓存仍有效（用户仍在词上）→ 用缓存重建。 */
 function healHighlight(innerWin: Window) {
   try {
-    if (_isHealing) return;
+    const state = highlightObservers.get(innerWin);
+    if (state?.healing) return;
     // 跨文档检查(2026-08-12 修复):高亮可能挂在 viewer iframe 的 pageEl
     // 而非事件窗口 reader.html —— 只查 innerWin.document 会误判"无高亮",
     // 导致观察器每次 pageEl 变化都重建一层 → 同一单词多层高亮累积。
@@ -2437,21 +2911,26 @@ function healHighlight(innerWin: Window) {
           break;
         }
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     if (hasHighlight) return; // DOM 中仍有高亮 → 由正常流程 / reflow 负责
     const range = (innerWin as any).__hteLastRange as Range | null | undefined;
     if (!range) return; // 用户已移开，不复活
-    const located = (innerWin as any).__hteLastLocated as LocatedWord | null | undefined;
+    const located = (innerWin as any).__hteLastLocated as
+      LocatedWord | null | undefined;
     // 2026-08-12 隐藏 A 通道:无 located(C 失败)时不复活 A 高亮(range
     // getClientRects 带 textLayer 偏差)—— 与 highlightHit 一致。
     if (!located) return;
-    _isHealing = true;
+    if (state) state.healing = true;
     try {
       applyHighlight(innerWin, range, located);
     } finally {
-      _isHealing = false;
+      if (state) state.healing = false;
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /* ----------------------------- translate + popup ----------------------------- */
@@ -2471,14 +2950,19 @@ async function doTranslate(
   // 旧弹窗未翻译完成时新 doTranslate 不创建新弹窗，记录 pending 等旧完成后再处理。
   // 旧弹窗稳定显示 → 用户感知「加载期间弹窗不跟随鼠标」；旧完成后立即用 pending 词
   // 替换弹窗（一次完整切换，非加载中跳动）。
-  const existing = innerWin.document.getElementById(POPUP_ID) as
-    | HTMLElement
-    | null;
+  const existing = innerWin.document.getElementById(
+    POPUP_ID,
+  ) as HTMLElement | null;
   if (existing && (existing as any).__hteTranslating) {
     // 同词 cache hit 由 translateWord 内部处理，这里只记录不同词
     if (existing.dataset.word !== word) {
       (existing as any).__htePending = {
-        word, range, lastWordRef, contextLineRef, reader, innerWin,
+        word,
+        range,
+        lastWordRef,
+        contextLineRef,
+        reader,
+        innerWin,
       };
     }
     return;
@@ -2580,7 +3064,15 @@ async function doTranslate(
 
   // +生词本 button — create immediately with the popup shell, before
   // translation completes.  Keep a ref so auto-add can drive states.
-  const wordBtn = maybeAddWordButton(innerWin, row, word, "hover", reader, range, contextLineRef.get());
+  const wordBtn = maybeAddWordButton(
+    innerWin,
+    row,
+    word,
+    "hover",
+    reader,
+    range,
+    contextLineRef.get(),
+  );
   // 发音按钮 — 与 +按钮 同时创建（出现时机参考+按钮）。音频 URL 翻译完成后填充。
   const pronBtn = maybeAddPronunciationButton(innerWin, row, wordBtn);
 
@@ -2590,7 +3082,8 @@ async function doTranslate(
   const btnGroupFirst = wordBtn || pronBtn;
   const btnGroupLast = pronBtn || wordBtn;
   if (btnGroupFirst && btnGroupLast && btnGroupLast.parentNode === row) {
-    const leftMode = ((getPref("wordButtonPosition") as string) || "right") === "left";
+    const leftMode =
+      ((getPref("wordButtonPosition") as string) || "right") === "left";
     // 右侧按钮模式：文字在左 → 第一个按钮（最靠近文字）加左 margin；
     // 左侧按钮模式：文字在右 → 最后一个按钮（最靠近文字）加右 margin。
     if (leftMode) {
@@ -2629,15 +3122,21 @@ async function doTranslate(
   try {
     const ro = new ResizeObserver(() => {
       try {
-        dbg(`popup resized to ${popup.offsetWidth}x${popup.offsetHeight}, repositioning`);
+        dbg(
+          `popup resized to ${popup.offsetWidth}x${popup.offsetHeight}, repositioning`,
+        );
         repositionHoverPopup(innerWin, popup, range);
       } catch (e) {
-        dbg(`popup resize reposition error: ${String((e as any)?.message || e)}`);
+        dbg(
+          `popup resize reposition error: ${String((e as any)?.message || e)}`,
+        );
       }
     });
     ro.observe(popup);
     (popup as any).__hteResizeObserver = ro;
-    dbg(`popup resize observer created (${popup.offsetWidth}x${popup.offsetHeight})`);
+    dbg(
+      `popup resize observer created (${popup.offsetWidth}x${popup.offsetHeight})`,
+    );
   } catch (e) {
     dbg(`ResizeObserver unavailable: ${String((e as any)?.message || e)}`);
   }
@@ -2659,7 +3158,9 @@ async function doTranslate(
   const setTrPromise = (p: Promise<any>) => {
     try {
       if (wordBtn) (wordBtn as any)._trPromise = p;
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     return p;
   };
   if (getPref("translateEngine") === "dict") {
@@ -2670,6 +3171,9 @@ async function doTranslate(
     // 或查空导致回退显示完整词典条目。
     const dictPromise = (async () => {
       const dictR = await fetchDictResult(word, reader);
+      // 保留完整词典响应供加词/注释使用。tr.result 只是弹窗首条简释，
+      // 不能用简释或音标反推完整释义。
+      dictResult = dictR;
       if (dictR?.result) {
         const short = extractFirstDefinition(dictR.result, dictR.service);
         if (short) {
@@ -2697,26 +3201,39 @@ async function doTranslate(
   } else {
     tr = await setTrPromise(translateWord(word, reader));
   }
-  if (word !== lastWordRef.get()) return; // moved away during request
+  if (doc.getElementById(POPUP_ID) !== popup) return; // 已被其他流程替换/关闭
 
-  // 主翻译完成：标记 translating=false，检查是否有 pending 词在等
-  // （加载期间用户移到新词被记录的 pending，等旧完成立即用新词取）
-  (popup as any).__hteTranslating = false;
-  const pending = (popup as any).__htePending as
-    | { word: string; range?: Range; lastWordRef: any; contextLineRef: any; reader: any; innerWin: Window }
-    | null;
-  if (pending && pending.word !== word) {
-    (popup as any).__htePending = null;
+  // 无论新旧词是否相同，都必须先解除 translating 并消费 pending；否则旧请求
+  // 在换词后返回会永久锁死弹窗，新词只能不断覆盖 pending、永远无法显示。
+  const pending = finishPopupRequest<{
+    word: string;
+    range?: Range;
+    lastWordRef: any;
+    contextLineRef: any;
+    reader: any;
+    innerWin: Window;
+  }>(popup, word);
+  if (pending) {
     void doTranslate(
-      pending.innerWin, pending.reader, pending.word,
-      pending.lastWordRef, pending.contextLineRef, pending.range,
+      pending.innerWin,
+      pending.reader,
+      pending.word,
+      pending.lastWordRef,
+      pending.contextLineRef,
+      pending.range,
     );
+    return;
+  }
+  if (word !== lastWordRef.get()) {
+    schedulePopupAutoClose(innerWin);
+    return; // 无 pending 的过期结果不再写入 UI
   }
 
   if (!tr.ok) {
-    status.textContent = tr.error === "no-engine"
-      ? getString("hover-popup-no-engine")
-      : tr.result || getString("hover-popup-empty");
+    status.textContent =
+      tr.error === "no-engine"
+        ? getString("hover-popup-no-engine")
+        : tr.result || getString("hover-popup-empty");
     schedulePopupAutoClose(innerWin);
     return;
   }
@@ -2731,22 +3248,31 @@ async function doTranslate(
   // Also fetch full dictionary result when annotation sync + annotation
   // translate is enabled, so the annotation comment/body contains the full
   // dictionary entry instead of just the short translation.
-  const needDictForAnnotation = getPref("enableAnnotationSync") &&
-    getPref("enableAnnotationTranslate");
+  const needDictForAnnotation =
+    getPref("enableAnnotationSync") && getPref("enableAnnotationTranslate");
   // 「同步至本地」场景同样需要完整字典释义（CSV / Zotero 笔记写入 exp+phon），
   // 不应受注释同步开关限制（2026-08-24 修复：平台为云端 + 同步至本地时
   // 完整释义依赖被错误绑定到注释开关，导致 CSV 缺音标/只有简译）。
   const syncToLocal = getPref("syncToLocal") as string;
-  if (wordBtn && (getPref("wordbookPlatform") === "local" ||
-                  getPref("wordbookPlatform") === "zotero" ||
-                  syncToLocal === "local" ||
-                  syncToLocal === "zotero" ||
-                  needDictForAnnotation)) {
+  if (
+    wordBtn &&
+    (getPref("wordbookPlatform") === "local" ||
+      getPref("wordbookPlatform") === "zotero" ||
+      syncToLocal === "local" ||
+      syncToLocal === "zotero" ||
+      needDictForAnnotation)
+  ) {
     // Determine which word to query: when lemma mode is on, use the
     // headword so phon/exp match the stored word (not the inflected form).
     const dictWord = getPref("lemmaMode") === "lemma" ? toLemma(word) : word;
-    dictResult = await fetchDictResult(dictWord, reader);
-    if (dictResult) {
+    // 词典引擎已经在上面取得完整响应；词头相同时直接复用，避免重复请求。
+    // 翻译引擎的结果始终只是简译，必须另查词典。词形还原改变词头时也要
+    // 重查，使释义、音标与最终保存的词头一致；重查失败可保留原词的完整
+    // 词典响应，但不能把首条简释误当成完整词典释义。
+    if (getPref("translateEngine") !== "dict" || dictWord !== word) {
+      dictResult = (await fetchDictResult(dictWord, reader)) || dictResult;
+    }
+    if (dictResult?.result) {
       expText = dictResult.result.trim();
       // Extract phon from dict task's audio (first entry only, single IPA)
       if (dictResult.audio.length > 0) {
@@ -2771,6 +3297,13 @@ async function doTranslate(
   if (wordBtn) {
     wordBtn.dataset.trResult = expText;
     wordBtn.dataset.phon = phonText;
+    // 性能（v0.3.8）：通知点击处理器「词典释义已就绪」，替代旧的 200ms 轮询。
+    try {
+      (wordBtn as any)._trReadyResolve?.(expText);
+      (wordBtn as any)._trReadyResolve = null;
+    } catch {
+      /* ignore */
+    }
   }
 
   // ── 发音功能：音频 URL 链收集（需求一/二/三共用） ──
@@ -2781,9 +3314,11 @@ async function doTranslate(
   //   2. 有道 TTS 合成（国内可达）
   //   3. Google TTS 合成（最终兜底）
   // playAudio 依次尝试，前一来源加载失败自动切换下一个。
-  let audioUrls: string[] = [];
+  const audioUrls: string[] = [];
   const realUrl =
-    (tr.task?.audio?.length > 0 && tr.task.audio[0].url && tr.task.audio[0].url) ||
+    (tr.task?.audio?.length > 0 &&
+      tr.task.audio[0].url &&
+      tr.task.audio[0].url) ||
     (dictResult?.audio?.length > 0 && dictResult.audio[0].url) ||
     "";
   if (realUrl) audioUrls.push(realUrl);
@@ -2799,16 +3334,21 @@ async function doTranslate(
     pronBtn.dataset.audioUrls = JSON.stringify(audioUrls);
   }
   // 发音诊断：发音相关功能启用时记录音频来源情况（帮助定位无声音问题）
-  if (pronBtn || getPref("enableAutoPronunciation") ||
-      getPref("pronunciationShortcut")) {
+  if (
+    pronBtn ||
+    getPref("enableAutoPronunciation") ||
+    getPref("pronunciationShortcut")
+  ) {
     try {
       Zotero.debug(
         `[hover-translate-eudic] audio ${audioUrl ? "ok" : "EMPTY"} ` +
-        `(real=${audioUrl ? "yes" : "no"}, chain=${audioUrls.length}, ` +
-        `task.audio=${tr.task?.audio?.length ?? 0}, ` +
-        `dict.audio=${dictResult?.audio?.length ?? 0})`,
+          `(real=${audioUrl ? "yes" : "no"}, chain=${audioUrls.length}, ` +
+          `task.audio=${tr.task?.audio?.length ?? 0}, ` +
+          `dict.audio=${dictResult?.audio?.length ?? 0})`,
       );
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
   // 发音快捷键：记录当前活跃发音数据（弹窗清除时清空）
   if (audioUrls.length > 0) {
@@ -2855,7 +3395,15 @@ async function doTranslate(
     isSingleEnglishWord(word) &&
     wordBtn
   ) {
-    void autoAddWordWithButton(word, wordBtn, expText, phonText, reader, range, contextLineRef.get());
+    void autoAddWordWithButton(
+      word,
+      wordBtn,
+      expText,
+      phonText,
+      reader,
+      range,
+      contextLineRef.get(),
+    );
   }
 }
 
@@ -2870,47 +3418,31 @@ async function autoAddWordWithButton(
   /** 例句原文（PDF 上下文句子），成功加词后写入记忆 JSON ctx（M2）。 */
   contextLine?: string,
 ) {
+  const win = btn.ownerDocument?.defaultView as Window | null;
+  if (win) cancelPopupAutoClose(win);
+  btn.innerHTML = LOADING_ICON_SVG;
+  btn.setAttribute("disabled", "true");
   try {
-    const win = btn.ownerDocument?.defaultView as Window | null;
-    if (win) cancelPopupAutoClose(win);
-    btn.innerHTML = LOADING_ICON_SVG; // 处理中：加载动画（灰色，跟随按钮 currentColor）
-    btn.setAttribute("disabled", "true");
-    // Build annotation context (same as manual click path).
-    const lastPos = (win as any)?.__hoverLastPos as { x?: number; y?: number } | undefined;
-    const lastLocated = (win as any)?.__hteLastLocated as
-      | { word?: string; rects?: [number, number, number, number][]; bundle?: { pageIndex?: number } }
-      | null
-      | undefined;
-    const annotationCtx = reader
-      ? {
-          attachmentID: (reader as any).itemID as number,
-          reader,
-          range,
-          // 传鼠标坐标:C 通道定位批注几何用真实鼠标位置,不受 textLayer 错位影响
-          mouseX: lastPos?.x,
-          mouseY: lastPos?.y,
-          pdfRects: lastLocated?.rects,
-          pageIndex: lastLocated?.bundle?.pageIndex,
-          // 取词高亮命中的词（复合词分段后为鼠标所在段）——注释文本/几何与此一致
-          annotatedWord: lastLocated?.word,
-        }
+    const annotationCtx = win
+      ? buildAnnotationCtxFromButton(win, btn, reader, range)
       : undefined;
-    try {
-      (globalThis as any).Zotero?.debug?.(
-        `[hte-ann] hoverTranslate(auto): building ctx, reader.itemID=${(reader as any)?.itemID}, ` +
-        `hasReader=${!!reader}, hasRange=${!!range}`,
-      );
-    } catch { /* ignore */ }
-    const ok = await addWordToEudic(word, trResult || "", phonText || "", annotationCtx, contextLine);
-    if (ok) {
-      btn.textContent = "✓";
-      btn.style.color = "#22c55e";
-      btn.style.borderColor = "#22c55e";
-    } else {
-      btn.textContent = "✗";
-      btn.style.color = "#ef4444";
-      btn.style.borderColor = "#ef4444";
-    }
+    const ok = await addWordToEudic(
+      word,
+      trResult || "",
+      phonText || "",
+      annotationCtx,
+      contextLine,
+    );
+    btn.textContent = ok ? "✓" : "✗";
+    btn.style.color = ok ? "#22c55e" : "#ef4444";
+    btn.style.borderColor = ok ? "#22c55e" : "#ef4444";
+  } catch (e) {
+    btn.textContent = "✗";
+    btn.style.color = "#ef4444";
+    btn.style.borderColor = "#ef4444";
+    dbg(`auto-add failed: ${String((e as any)?.message || e)}`);
+  } finally {
+    // 异常路径也必须恢复倒计时和按钮，否则弹窗永久停留且无法重试。
     if (win) resumePopupAutoClose(win);
     setTimeout(() => {
       btn.innerHTML = PLUS_ICON_SVG;
@@ -2918,8 +3450,6 @@ async function autoAddWordWithButton(
       btn.style.borderColor = "var(--hte-btn-border, rgba(130,130,130,0.38))";
       btn.removeAttribute("disabled");
     }, 1000);
-  } catch {
-    /* ignore */
   }
 }
 
@@ -2962,13 +3492,14 @@ function bindPopupHoverPause(innerWin: Window, popup: HTMLElement) {
     });
     // 初始检查：弹窗刚创建时鼠标可能已在弹窗区域内（弹窗较大覆盖指针）
     const pos = (innerWin as any).__hoverLastPos as
-      | { x: number; y: number }
-      | undefined;
+      { x: number; y: number } | undefined;
     if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
       const r = popup.getBoundingClientRect();
       if (
-        pos.x >= r.left && pos.x <= r.right &&
-        pos.y >= r.top && pos.y <= r.bottom
+        pos.x >= r.left &&
+        pos.x <= r.right &&
+        pos.y >= r.top &&
+        pos.y <= r.bottom
       ) {
         setPaused(true);
         cancelPopupAutoClose(innerWin);
@@ -2998,7 +3529,8 @@ function remountAnchorHighlight(innerWin: Window) {
   try {
     const popup = (innerWin as any).__hteAnchorPopup as HTMLElement | null;
     if (!popup || innerWin.document.getElementById(POPUP_ID) !== popup) return;
-    const located = (popup as any).__hteLocated as LocatedWord | null | undefined;
+    const located = (popup as any).__hteLocated as
+      LocatedWord | null | undefined;
     const r = (popup as any).__hteRange as Range | null | undefined;
     clearHighlight(innerWin);
     if (located?.rects?.length && located.bundle) {
@@ -3006,7 +3538,9 @@ function remountAnchorHighlight(innerWin: Window) {
     } else if (r) {
       mountRangeHighlight(innerWin, r);
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 function bindPopupAnchorHighlight(innerWin: Window, popup: HTMLElement) {
@@ -3020,7 +3554,8 @@ function bindPopupAnchorHighlight(innerWin: Window, popup: HTMLElement) {
         try {
           if (shown) return;
           const lr = (innerWin as any).__hteLastRange;
-          const located = (popup as any).__hteLocated as LocatedWord | null | undefined;
+          const located = (popup as any).__hteLocated as
+            LocatedWord | null | undefined;
           // 用户仍在词上(正常取词高亮在位) → 不叠加联动高亮
           if (lr) return;
           clearHighlight(innerWin); // 清残留(含上次联动)
@@ -3037,7 +3572,9 @@ function bindPopupAnchorHighlight(innerWin: Window, popup: HTMLElement) {
           // (__hteLastRange 为空)时重渲染联动高亮 —— 否则悬停弹窗期间缩放
           // 字体/滚动后,fixed 覆盖层停留旧坐标(用户报告 2026-08-23)。
           (innerWin as any).__hteAnchorPopup = shown ? popup : null;
-        } catch { /* ignore */ }
+        } catch {
+          /* ignore */
+        }
       }, 0);
     };
     const clear = () => {
@@ -3046,13 +3583,17 @@ function bindPopupAnchorHighlight(innerWin: Window, popup: HTMLElement) {
       try {
         (innerWin as any).__hteAnchorPopup = null;
         clearHighlight(innerWin);
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     };
     popup.addEventListener("mouseenter", render);
     popup.addEventListener("mouseleave", clear);
     // 弹窗销毁时若鼠标仍在其上(mouseleave 不会触发),由 clearPopup 调用兜底
     (popup as any).__hteAnchorClear = clear;
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /** Auto-close the hover popup after a delay (keeps it clickable meanwhile).
@@ -3139,16 +3680,13 @@ function appendExtraResult(
   text: string,
   fontSize: string,
   lineHeight: string,
-  isHtml?: boolean,
   /** 分割线方向：top=分隔线在释义上方（释义位于核心区下方时）；bottom=在释义下方（释义位于核心区上方时） */
   dividerPos: "top" | "bottom" = "top",
 ) {
   const ex = doc.createElement("div");
-  if (isHtml) {
-    ex.innerHTML = text;
-  } else {
-    ex.textContent = text;
-  }
+  // 翻译服务返回的是不可信网络文本。即使以后调用方要求富文本，也不能把
+  // 原始响应直接注入 privileged reader document。
+  ex.textContent = text;
   const divider =
     dividerPos === "bottom"
       ? "margin-bottom:4px;border-bottom:1px solid var(--hte-divider, #e0e0e0);padding-bottom:4px;"
@@ -3181,11 +3719,14 @@ async function fillDictionaryResult(
         dbg("fillDictionaryResult: dict disabled in pdf-translate");
         return;
       }
-      dictSource = (Zotero.Prefs.get(
-        "extensions.zotero.ZoteroPDFTranslate.dictSource",
-        true,
-      ) as string) || "";
-    } catch { /* ignore */ }
+      dictSource =
+        (Zotero.Prefs.get(
+          "extensions.zotero.ZoteroPDFTranslate.dictSource",
+          true,
+        ) as string) || "";
+    } catch {
+      /* ignore */
+    }
     if (dictSource) break;
     if (attempt === 0) await new Promise((r) => setTimeout(r, 200));
   }
@@ -3200,11 +3741,9 @@ async function fillDictionaryResult(
       itemID: reader.itemID,
     });
     if (task && task.status === "success" && task.result) {
-      const formatted = task.result
-        .replace(/;\s*/g, '\n')
-        .replace(/\s+(n\.|adj\.|adv\.|v\.|vi\.|vt\.|prep\.|conj\.|pron\.|int\.|网络释义)\s*/gi,
-          (_: string, pos: string) => `\n<span style="color:var(--hte-primary, #1a1a1a)">${pos}</span> `)
-        .replace(/^\n+/, '');
+      const formatted = String(task.result)
+        .replace(/;\s*/g, "\n")
+        .replace(/^\n+/, "");
       // 双弹窗竞态校验：词典查询有网络延迟，期间用户可能已移到新词——
       // 主弹窗必须还在且 dataset.word 仍是本词，否则丢弃结果
       const popup = doc.getElementById(POPUP_ID) as HTMLElement | null;
@@ -3217,7 +3756,28 @@ async function fillDictionaryResult(
       if (!dict) return;
       const body = doc.createElement("div");
       body.style.cssText = `color:var(--hte-secondary, #555555);white-space:pre-wrap;word-break:break-word;font-size:${fontSize}px;line-height:${lineHeight};transition:color .2s;`;
-      body.innerHTML = formatted;
+      // 只给插件自己识别的词性标记加样式；所有网络文本均走 TextNode，
+      // 避免词典响应中的标签、事件属性或链接进入 Zotero 的特权文档。
+      const posPattern =
+        /\s+(n\.|adj\.|adv\.|v\.|vi\.|vt\.|prep\.|conj\.|pron\.|int\.|网络释义)\s*/gi;
+      let cursor = 0;
+      for (
+        let match = posPattern.exec(formatted);
+        match;
+        match = posPattern.exec(formatted)
+      ) {
+        body.appendChild(
+          doc.createTextNode(formatted.slice(cursor, match.index)),
+        );
+        body.appendChild(doc.createTextNode("\n"));
+        const pos = doc.createElement("span");
+        pos.style.color = "var(--hte-primary, #1a1a1a)";
+        pos.textContent = match[1];
+        body.appendChild(pos);
+        body.appendChild(doc.createTextNode(" "));
+        cursor = match.index + match[0].length;
+      }
+      body.appendChild(doc.createTextNode(formatted.slice(cursor)));
       dict.appendChild(body);
       // 释义弹窗首帧定位（此后由 positionPopup 尾部跟随维护）
       positionDictPopup(win, popup);
@@ -3305,8 +3865,10 @@ async function translateWord(
       dbg(
         `translate result status=${task.status} len=${(task.result || "").length} extra=${(task.extraTasks || []).length}`,
       );
+      const succeeded = task?.status === "success";
+      if (!succeeded) translateCache.delete(cacheKey); // 临时失败不得永久缓存
       return {
-        ok: task.status === "success",
+        ok: succeeded,
         result: task.result || "",
         task,
       };
@@ -3366,8 +3928,7 @@ function syncPopupLayout(popup: HTMLElement, placeBelow: boolean): void {
     if (!dictArea || !row) return;
     // 用字面量 4（DOCUMENT_POSITION_PRECEDING）替代 Node 全局——
     // 主进程特权环境可能没有 Node 常量，直接用 compareDocumentPosition 位掩码
-    const dictPrecedesRow =
-      (dictArea.compareDocumentPosition(row) & 4) !== 0;
+    const dictPrecedesRow = (dictArea.compareDocumentPosition(row) & 4) !== 0;
     const wantPrecede = !placeBelow; // 上方模式：释义区在核心区之前
     if (dictPrecedesRow !== wantPrecede) {
       if (wantPrecede) {
@@ -3421,7 +3982,11 @@ function positionPopup(
   // 6~13px;对齐 zotero-sentence-translator 的单一锚源方案)。
   // 跨行词(range 拆成多块)时按鼠标 Y 选最近一块作锚点(与 v0.3.5 快照
   // 路径的选块语义一致),弹窗贴近鼠标所在行而非两行并集。
-  const liveRangeAnchor = (): { x: number; top: number; bottom: number } | null => {
+  const liveRangeAnchor = (): {
+    x: number;
+    top: number;
+    bottom: number;
+  } | null => {
     if (!range) return null;
     try {
       const all = Array.from(range.getClientRects() ?? []).filter(
@@ -3430,8 +3995,7 @@ function positionPopup(
       if (!all.length) return null;
       let chosen = all;
       const lastPos = (innerWin as any).__hoverLastPos as
-        | { x?: number; y?: number }
-        | undefined;
+        { x?: number; y?: number } | undefined;
       if (all.length > 1 && typeof lastPos?.y === "number") {
         let best: DOMRect | null = null;
         let bestDist = Infinity;
@@ -3444,7 +4008,10 @@ function positionPopup(
         }
         if (best) chosen = [best];
       }
-      let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+      let left = Infinity,
+        right = -Infinity,
+        top = Infinity,
+        bottom = -Infinity;
       for (const r of chosen) {
         left = Math.min(left, r.left);
         right = Math.max(right, r.right);
@@ -3480,13 +4047,15 @@ function positionPopup(
     anchor = liveRangeAnchor();
   }
   if (!anchor) {
-    const lockedLocated = (popup as any).__hteLocated as LocatedWord | null | undefined;
-    const located = lockedLocated ?? ((innerWin as any).__hteLastLocated as LocatedWord | null | undefined);
+    const lockedLocated = (popup as any).__hteLocated as
+      LocatedWord | null | undefined;
+    const located =
+      lockedLocated ??
+      ((innerWin as any).__hteLastLocated as LocatedWord | null | undefined);
     if (located) {
       try {
         const lastPos = (innerWin as any).__hoverLastPos as
-          | { x?: number; y?: number }
-          | undefined;
+          { x?: number; y?: number } | undefined;
         anchor = wordAnchorFromLocated(innerWin, located, lastPos?.y);
       } catch {
         anchor = null;
@@ -3536,8 +4105,7 @@ function positionPopup(
   } else {
     // 回退：用鼠标最后位置（原逻辑）。
     const last = (innerWin as any).__hoverLastPos as
-      | { x: number; y: number }
-      | undefined;
+      { x: number; y: number } | undefined;
     x = (last?.x ?? vw / 2) + 14;
     y = (last?.y ?? vh / 2) + 18;
     if (x + EST_W > vw) x = (last?.x ?? vw / 2) - EST_W - 14;
@@ -3560,7 +4128,9 @@ function positionPopup(
   // 重定位路径都经过本函数，跟随能力在此一处收敛）
   try {
     positionDictPopup(innerWin, popup);
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /**
@@ -3593,14 +4163,17 @@ function positionDictPopup(innerWin: Window, mainPopup: HTMLElement): void {
       const r = (mainPopup as any).__hteRange as Range | undefined;
       const rects = r?.getClientRects?.() ?? [];
       if (rects.length > 0) {
-        let top = Infinity, bottom = -Infinity;
+        let top = Infinity,
+          bottom = -Infinity;
         for (const rr of Array.from(rects)) {
           top = Math.min(top, rr.top);
           bottom = Math.max(bottom, rr.bottom);
         }
         wordRect = { top, bottom } as DOMRect;
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     if (wordRect) {
       // 主弹窗整体在词上方 → 外侧=上方；否则外侧=下方
       outerTop = mr.bottom > wordRect.top + 2 ? false : true;
@@ -3611,9 +4184,7 @@ function positionDictPopup(innerWin: Window, mainPopup: HTMLElement): void {
     }
 
     // 外侧可用空间 → 收缩限高（像素值，zoom 安全）
-    const avail = outerTop
-      ? mr.top - GAP - 4
-      : vh - 4 - (mr.bottom + GAP);
+    const avail = outerTop ? mr.top - GAP - 4 : vh - 4 - (mr.bottom + GAP);
     const baseMaxH = Math.max(120, Math.min(Math.floor(vh * 0.3), 300));
     if (avail < MIN_READABLE) {
       // 极端贴边：回退主弹窗内侧（历史行为），尽量少遮挡
@@ -3642,7 +4213,9 @@ function positionDictPopup(innerWin: Window, mainPopup: HTMLElement): void {
     if (y < 4) y = 4;
     dict.style.left = `${x}px`;
     dict.style.top = `${y}px`;
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /**
@@ -3664,7 +4237,9 @@ function createDictPopup(innerWin: Window, word: string): HTMLElement | null {
     // 字距/行高隔离规则必须在挂载前就位
     try {
       ensurePopupSpacingStyle(doc);
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     const dict = doc.createElement("div");
     dict.id = DICT_POPUP_ID;
     dict.dataset.word = word;
@@ -3712,16 +4287,22 @@ function bindDictHoverPause(innerWin: Window, dict: HTMLElement) {
     });
     // 初始检查：释义弹窗出现时鼠标可能恰好已在其区域内
     const pos = (innerWin as any).__hoverLastPos as
-      | { x?: number; y?: number }
-      | undefined;
+      { x?: number; y?: number } | undefined;
     if (pos && typeof pos.x === "number" && typeof pos.y === "number") {
       const r = dict.getBoundingClientRect();
-      if (pos.x >= r.left && pos.x <= r.right && pos.y >= r.top && pos.y <= r.bottom) {
+      if (
+        pos.x >= r.left &&
+        pos.x <= r.right &&
+        pos.y >= r.top &&
+        pos.y <= r.bottom
+      ) {
         (innerWin as any).__htePopupHoverPaused = true;
         cancelPopupAutoClose(innerWin);
       }
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /* ----------------------------- wordbook button ----------------------------- */
@@ -3737,7 +4318,8 @@ function bindDictHoverPause(innerWin: Window, dict: HTMLElement) {
 function applyBtnFeedback(btn: HTMLButtonElement): void {
   try {
     const BASE_TRANSITION = "color 0.2s, border-color 0.2s, box-shadow 0.2s";
-    const PRESS_TRANSITION = "color 0.2s, border-color 0.2s, box-shadow 0.2s, filter 0.15s, transform 0.15s";
+    const PRESS_TRANSITION =
+      "color 0.2s, border-color 0.2s, box-shadow 0.2s, filter 0.15s, transform 0.15s";
     btn.style.transition = PRESS_TRANSITION;
     const onEnter = () => {
       if (btn.hasAttribute("disabled")) return;
@@ -3771,6 +4353,69 @@ function applyBtnFeedback(btn: HTMLButtonElement): void {
   }
 }
 
+/**
+ * Build the annotation context for the hover "+" button.
+ *
+ * Issue #3 (v0.3.8): the context is anchored to the **popup's creation-time**
+ * located snapshot (`popup.__hteLocated`) rather than the live
+ * `innerWin.__hteLastLocated`. The user moves the pointer from the word to the
+ * "+" button, and `__hteLastLocated` may already have been overwritten by a
+ * different word on the way — annotating the wrong word.
+ *
+ * When the snapshot provides PDF rects, mouse coordinates are deliberately
+ * omitted so `syncWordAnnotation` uses those rects directly instead of
+ * re-locating from the (now off-word) pointer position.
+ */
+function buildAnnotationCtxFromButton(
+  innerWin: Window,
+  btn: HTMLElement,
+  reader?: _ZoteroTypes.ReaderInstance,
+  range?: Range,
+):
+  | {
+      attachmentID: number;
+      reader?: any;
+      range?: Range;
+      viewportRects?: {
+        top: number;
+        left: number;
+        width: number;
+        height: number;
+      }[];
+      pageIndex?: number;
+      pdfRects?: [number, number, number, number][];
+      mouseX?: number;
+      mouseY?: number;
+      annotatedWord?: string;
+    }
+  | undefined {
+  if (!reader) return undefined;
+  const popup = btn.closest?.(`#${POPUP_ID}`) as HTMLElement | null;
+  const located = (popup as any)?.__hteLocated as
+    | {
+        word?: string;
+        rects?: [number, number, number, number][];
+        bundle?: { pageIndex?: number };
+      }
+    | null
+    | undefined;
+  const hasRects = !!(located?.rects && located.rects.length);
+  const lastPos = (innerWin as any)?.__hoverLastPos as
+    { x?: number; y?: number } | undefined;
+  return {
+    attachmentID: (reader as any).itemID as number,
+    reader,
+    range,
+    // 快照已有精确 PDF 坐标 → 不传鼠标坐标，避免用「已离开单词」的指针
+    // 位置重新 locateWord 标错词；无快照（SDT 等）保留旧鼠标兜底路径。
+    mouseX: hasRects ? undefined : lastPos?.x,
+    mouseY: hasRects ? undefined : lastPos?.y,
+    pdfRects: located?.rects,
+    pageIndex: located?.bundle?.pageIndex,
+    annotatedWord: located?.word,
+  };
+}
+
 function maybeAddWordButton(
   innerWin: Window,
   container: HTMLElement,
@@ -3785,15 +4430,7 @@ function maybeAddWordButton(
   const scenePref = getPref("buttonShowScene");
   if (scenePref !== "both" && scenePref !== scene) return null;
   if (!isSingleEnglishWord(word)) return null;
-  const platform = getPref("wordbookPlatform") as string;
-  const hasStorage = platform === "maimemo"
-    ? !!getPref("maimemoToken")
-    : platform === "shanbay"
-      ? !!getPref("shanbayToken")
-      : platform === "local"
-      ? true
-      : !!getPref("eudicToken");
-  if (!hasStorage) return null;
+  if (!hasWordbookStorage()) return null;
 
   const doc = container.ownerDocument!;
 
@@ -3842,46 +4479,61 @@ function maybeAddWordButton(
         // 等翻译主体完成（简译显示；随后主流程继续取字典释义写 dataset）
         await Promise.race([
           pending,
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), WAIT_TRANSLATION_MS)),
+          new Promise<null>((resolve) =>
+            setTimeout(() => resolve(null), WAIT_TRANSLATION_MS),
+          ),
         ]);
       }
-      // 轮询等待主流程把字典释义写入 dataset.trResult（200ms 间隔，超时兜底）
-      const deadline = Date.now() + WAIT_TRANSLATION_MS;
-      while (!btn.dataset.trResult && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 200));
+      // 等主流程把词典释义写入 dataset.trResult（Promise 信号，超时兜底）。
+      // 性能（v0.3.8）：用主翻译完成时 resolve 的 _trReady 替代旧的 200ms 轮询，
+      // 点击瞬间即可继续，不再空转等待。
+      if (!btn.dataset.trResult) {
+        let ready = (btn as any)._trReady as Promise<string> | undefined;
+        if (!ready) {
+          ready = new Promise<string>((resolve) => {
+            (btn as any)._trReadyResolve = resolve;
+          });
+          (btn as any)._trReady = ready;
+        }
+        await Promise.race([
+          ready,
+          new Promise<null>((resolve) =>
+            setTimeout(() => resolve(null), WAIT_TRANSLATION_MS),
+          ),
+        ]);
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
 
     const trResult = btn.dataset.trResult || "";
     const phon = btn.dataset.phon || "";
-    const lastPos = (innerWin as any)?.__hoverLastPos as { x?: number; y?: number } | undefined;
-    // 取当前高亮词的 PDF 坐标（position 精确定位用）
-    const lastLocated = (innerWin as any)?.__hteLastLocated as
-      | { word?: string; rects?: [number, number, number, number][]; bundle?: { pageIndex?: number } }
-      | null
-      | undefined;
-    const annotationCtx = reader
-      ? {
-          attachmentID: (reader as any).itemID as number,
-          reader,
-          range,
-          // 传鼠标坐标:C 通道定位批注几何用真实鼠标位置,不受 textLayer 错位影响
-          mouseX: lastPos?.x,
-          mouseY: lastPos?.y,
-          // PDF 用户空间坐标 rects + 页码（zotero://open-pdf position 参数）
-          pdfRects: lastLocated?.rects,
-          pageIndex: lastLocated?.bundle?.pageIndex,
-          // 取词高亮命中的词（复合词分段后为鼠标所在段）——注释文本/几何与此一致
-          annotatedWord: lastLocated?.word,
-        }
-      : undefined;
+    const annotationCtx = buildAnnotationCtxFromButton(
+      innerWin,
+      btn,
+      reader,
+      range,
+    );
     try {
       (globalThis as any).Zotero?.debug?.(
         `[hte-ann] hoverTranslate: building ctx, reader.itemID=${(reader as any)?.itemID}, ` +
-        `hasReader=${!!reader}, hasRange=${!!range}`,
+          `hasReader=${!!reader}, hasRange=${!!range}`,
       );
-    } catch { /* ignore */ }
-    const ok = await addWordToEudic(word, trResult, phon, annotationCtx, contextLine);
+    } catch {
+      /* ignore */
+    }
+    let ok = false;
+    try {
+      ok = await addWordToEudic(
+        word,
+        trResult,
+        phon,
+        annotationCtx,
+        contextLine,
+      );
+    } catch (e) {
+      dbg(`manual add failed: ${String((e as any)?.message || e)}`);
+    }
     if (ok) {
       btn.textContent = "✓";
       btn.style.color = "#22c55e";
@@ -3977,7 +4629,9 @@ function maybeAddPronunciationButton(
     let urls: string[] = [];
     try {
       urls = JSON.parse(btn.dataset.audioUrls || "[]");
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     if (!urls.length) return;
     // 点击即暂停自动关闭倒计时（与 +按钮行为对齐）：播放期间弹窗不中途消失
     cancelPopupAutoClose(innerWin);
@@ -4031,11 +4685,13 @@ export async function fetchDictResult(
     const pdf = (Zotero as any).PDFTranslate;
     if (!pdf?.api?.translate) return null;
     const enabled = Zotero.Prefs.get(
-      "extensions.zotero.ZoteroPDFTranslate.enableDict", true,
+      "extensions.zotero.ZoteroPDFTranslate.enableDict",
+      true,
     ) as boolean;
     if (!enabled) return null;
     const dictSource = Zotero.Prefs.get(
-      "extensions.zotero.ZoteroPDFTranslate.dictSource", true,
+      "extensions.zotero.ZoteroPDFTranslate.dictSource",
+      true,
     ) as string;
     if (!dictSource) return null;
 
@@ -4068,7 +4724,11 @@ export async function fetchDictResult(
           dictCache.delete(cacheKey);
           return null;
         }
-        return { result: task.result, audio: task.audio || [], service: dictSource };
+        return {
+          result: task.result,
+          audio: task.audio || [],
+          service: dictSource,
+        };
       } catch (e) {
         dbg(
           `fetchDictResult: request error for "${word}" (service=${dictSource}): ${String((e as any)?.message || e)}`,
@@ -4124,10 +4784,10 @@ const IPA_LINE_CHARS =
 function isPhoneticLine(l: string): boolean {
   return (
     // 语言前缀 + 音标：英 [...]、美 [...]、uk /.../、us /.../（容忍 uk/'... 复制失真）
-    /^(英|美)\s*[\[/(]/.test(l) ||
-    /^(uk|us)\s*[/'\[(]/.test(l) ||
+    /^(英|美)\s*[[/(]/.test(l) ||
+    /^(uk|us)\s*[/'[(]/.test(l) ||
     // /ˈ.../、[ˈ...]、(ˈ.../) 音标行
-    (/^[/\[(]/.test(l) && /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(l)) ||
+    (/^[/[(]/.test(l) && /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(l)) ||
     // "uk ˈkɒmpjʊtə" / "ˈkɒmpjʊtə" 等无括号形式
     (/^[a-z]+ /i.test(l) &&
       /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑ]/.test(l) &&
@@ -4135,11 +4795,13 @@ function isPhoneticLine(l: string): boolean {
     // 纯 IPA 行（FreeDictAPI 的 "həˈloʊ,hɛˈloʊ"、剑桥音标 "kæt" 等）
     // 条件：行仅由字母+IPA+基础标点组成，且至少含一个 IPA 字符，无中文，
     //       无句末标点，长度 < 80（避免误判长英文句子）
-    new RegExp(`^[${IPA_LINE_CHARS}]+$`, "i").test(l) &&
+    // IPA 必须允许 U+0300–U+036F 组合符号；这里不是拼写错误。
+    // eslint-disable-next-line no-misleading-character-class
+    (new RegExp(`^[${IPA_LINE_CHARS}]+$`, "i").test(l) &&
       /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(l) &&
       !/[\u4e00-\u9fff]/.test(l) &&
       !/[.!?]$/.test(l) &&
-      l.length < 80
+      l.length < 80)
   );
 }
 
@@ -4156,7 +4818,10 @@ function isBarePosLine(l: string): boolean {
 /** 剥离行首 POS 前缀（英文 + 中文），可同时消费紧随其后的 [bracket] 标记（如科林斯 [count] / [不可数]）。无匹配时返回原字符串。 */
 function stripPosPrefix(l: string): string {
   // 英文 POS：word boundary, optional [bracket], optional dot, optional space
-  const en = l.replace(new RegExp(`^(${POS_WORDS})\\b(?:\\[[^\\]]*\\])?\\.?\\s*`, "i"), "");
+  const en = l.replace(
+    new RegExp(`^(${POS_WORDS})\\b(?:\\[[^\\]]*\\])?\\.?\\s*`, "i"),
+    "",
+  );
   if (en !== l) return en;
   // 中文 POS：中文无 \b，可选 [bracket]，可选空格
   return l.replace(
@@ -4182,7 +4847,10 @@ function stripPosPrefix(l: string): string {
 function extractFirstDefinition(dict: string, service?: string): string {
   if (!dict) return "";
   const svc = String(service || "").toLowerCase();
-  const lines = dict.replace(/\r/g, "").split("\n").map((l) => l.trim());
+  const lines = dict
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trim());
 
   // Weblio（en-ja）专用：标题「意味・対訳」后可能直接接全部释义（同一行）
   if (svc.includes("weblio")) {
@@ -4269,21 +4937,32 @@ function cleanDefinition(r: string, jp: boolean): string {
   let prev: string;
   do {
     prev = r;
-    r = r.replace(/^\s*[（(\[【][^）)\]】]*[）)\]】]\s*/, "");
+    r = r.replace(/^\s*[（([【][^）)\]】]*[）)\]】]\s*/, "");
   } while (r !== prev);
 
   if (jp || /[\u4e00-\u9fff\u3040-\u30ff]/.test(r)) {
-    r = r.split(/[:：;；|、,，\s]+/)[0].trim();
+    // 省略号是搭配结构的一部分，不是义项分隔符。例如 among 应保留
+    // “在 ... 之中”，不能因空格被截成“在”；分号后的下一义项仍不保留。
+    const hasEllipsis = /(?:\.{3}|…)/.test(r);
+    r = hasEllipsis
+      ? r.split(/[:：;；|、,，]+/)[0].trim()
+      : r.split(/[:：;；|、,，\s]+/)[0].trim();
   } else {
     r = r.split(/[;；|]/)[0].trim();
   }
-  r = r.replace(/\s*[(（\[][^)）\]]+[)）\]]\s*/g, " ").replace(/\s+/g, " ").trim();
+  r = r
+    .replace(/\s*[(（[][^)）\]]+[)）\]]\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return r;
 }
 
-/** Check if a string looks like IPA phonetic notation (contains Unicode IPA characters). */
+/** 裸文本音标必须含 IPA 特征字符，避免把 computer 等普通单词当成音标。 */
 function looksLikeIPA(s: string): boolean {
-  return /[ˈˌa-zA-Zəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]{4,}/.test(s);
+  return (
+    /[ˈˌːəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(s) &&
+    /^[ˈˌːa-zA-Zəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]+$/.test(s)
+  );
 }
 
 /** Extract phonetic notation from a dictionary/translation result string. */
@@ -4293,7 +4972,7 @@ export function extractPhonetic(text: string): string {
   let m = text.match(/\[([^\]]+?)\]/);
   if (m) return m[1];
   // 2. Try /.../ (e.g. /ˈkɒmpjʊtə/)
-  m = text.match(/\/([^\/]+?)\//);
+  m = text.match(/\/([^/]+?)\//);
   if (m) return m[1];
   // 3. Try the first word of the first line if it looks like IPA
   const firstLine = text.split("\n")[0].trim();
@@ -4311,7 +4990,7 @@ export function stripAudioText(raw: string): string {
   return stripped;
 }
 
-async function addWordToEudic(
+export async function addWordToEudic(
   word: string,
   translateResult?: string,
   phon?: string,
@@ -4319,7 +4998,12 @@ async function addWordToEudic(
     attachmentID: number;
     reader?: any;
     range?: Range;
-    viewportRects?: { top: number; left: number; width: number; height: number }[];
+    viewportRects?: {
+      top: number;
+      left: number;
+      width: number;
+      height: number;
+    }[];
     pageIndex?: number;
     pdfRects?: [number, number, number, number][];
     mouseX?: number;
@@ -4336,61 +5020,79 @@ async function addWordToEudic(
   // Remove sentence-case capitalization (e.g. "Subsequently" → "subsequently")
   // but preserve true acronyms / all-caps words (e.g. "NASA" stays "NASA").
   const lemma =
-    word === word.toUpperCase() && word.length > 1
-      ? raw
-      : raw.toLowerCase();
+    word === word.toUpperCase() && word.length > 1 ? raw : raw.toLowerCase();
   if (lemma !== word) {
     try {
-      Zotero.debug(
-        `[hover-translate-eudic] lemmatise: "${word}" → "${lemma}"`
-      );
-    } catch { /* ignore */ }
+      Zotero.debug(`[hover-translate-eudic] lemmatise: "${word}" → "${lemma}"`);
+    } catch {
+      /* ignore */
+    }
   }
   const platform = getPref("wordbookPlatform") as string;
+  const syncMode = getPref("syncToLocal") as string;
+  // 云端单词且未开启镜像/注释时，不需要原文链接；跳过 SDT 映射和动态模块加载，
+  // 让首个平台请求尽快发出。只有本地存储或确实要同步注释时才构建 src。
+  const needsSource =
+    platform === "local" ||
+    platform === "zotero" ||
+    syncMode === "local" ||
+    syncMode === "zotero" ||
+    !!(annotationCtx && getPref("enableAnnotationSync"));
   // ── Zotero 10 阅读模式(SDT)适配(2026-08-22) ──
   // SDT 悬停场景无 C 通道(__hteLastLocated=null)，annotationCtx 缺
   // pdfRects/pageIndex → src 跳转链接缺 position 参数、注释同步失败。
   // 用官方 mapper(SDTView.toSelector) 把 SDT range 映射回 PDF 用户坐标，
   // 回填后下游 buildSourceLink 与 syncWordAnnotation 自然恢复。
-  try {
-    const ctxAny = annotationCtx as any;
-    if (ctxAny?.range && ctxAny.reader &&
-        !(ctxAny.pdfRects?.length) &&
-        !Number.isInteger(ctxAny.pageIndex)) {
-      const { sdtRangeToSourcePosition } = await import("../utils/window");
-      const sdtPos = sdtRangeToSourcePosition(ctxAny.reader, ctxAny.range);
-      if (sdtPos) {
-        ctxAny.pdfRects = sdtPos.rects;
-        ctxAny.pageIndex = sdtPos.pageIndex;
-      } else {
-        // mapper 失败 → page 兜底（至少生成 ?page=N 定位当前页）。
-        // Zotero 10 实例无 reader.state.pageIndex，需多路径探测。
-        const { getReaderCurrentPageIndex } = await import("../utils/window");
-        const pg = getReaderCurrentPageIndex(ctxAny.reader);
-        if (pg != null) {
-          ctxAny.pageIndex = pg;
+  if (needsSource) {
+    try {
+      const ctxAny = annotationCtx as any;
+      if (
+        ctxAny?.range &&
+        ctxAny.reader &&
+        !ctxAny.pdfRects?.length &&
+        !Number.isInteger(ctxAny.pageIndex)
+      ) {
+        const { sdtRangeToSourcePosition } = await import("../utils/window");
+        const sdtPos = sdtRangeToSourcePosition(ctxAny.reader, ctxAny.range);
+        if (sdtPos) {
+          ctxAny.pdfRects = sdtPos.rects;
+          ctxAny.pageIndex = sdtPos.pageIndex;
+        } else {
+          // mapper 失败 → page 兜底（至少生成 ?page=N 定位当前页）。
+          // Zotero 10 实例无 reader.state.pageIndex，需多路径探测。
+          const { getReaderCurrentPageIndex } = await import("../utils/window");
+          const pg = getReaderCurrentPageIndex(ctxAny.reader);
+          if (pg != null) {
+            ctxAny.pageIndex = pg;
+          }
         }
       }
+    } catch {
+      /* ignore */
     }
-  } catch { /* ignore */ }
+  }
   // 构建原文跳转链接（zotero://open-pdf/...），供本地生词表 / Zotero 笔记条目跳转使用
   let src = "";
-  try {
-    const readerAny: any = (annotationCtx as any)?.reader;
-    const item: any = readerAny?.item ?? readerAny?._item;
-    const pageIndex = (annotationCtx as any)?.pageIndex
-      ?? readerAny?.state?.pageIndex;
-    const rects = (annotationCtx as any)?.pdfRects;
-    if (item?.key) {
-      const { buildSourceLink } = await import("./zoteroNote");
-      src = buildSourceLink({
-        attachmentKey: item.key,
-        libraryID: item.libraryID,
-        pageIndex: Number.isInteger(pageIndex) ? pageIndex : undefined,
-        rects: Array.isArray(rects) && rects.length ? rects : undefined,
-      });
+  if (needsSource) {
+    try {
+      const readerAny: any = (annotationCtx as any)?.reader;
+      const item: any = readerAny?.item ?? readerAny?._item;
+      const pageIndex =
+        (annotationCtx as any)?.pageIndex ?? readerAny?.state?.pageIndex;
+      const rects = (annotationCtx as any)?.pdfRects;
+      if (item?.key) {
+        const { buildSourceLink } = await import("./zoteroNote");
+        src = buildSourceLink({
+          attachmentKey: item.key,
+          libraryID: item.libraryID,
+          pageIndex: Number.isInteger(pageIndex) ? pageIndex : undefined,
+          rects: Array.isArray(rects) && rects.length ? rects : undefined,
+        });
+      }
+    } catch {
+      /* ignore */
     }
-  } catch { /* ignore */ }
+  }
   let ok = false;
   if (platform === "maimemo") {
     const client = createMaimemoClientFromPrefs();
@@ -4430,63 +5132,68 @@ async function addWordToEudic(
   } else {
     // platform === "eudic" (explicit guard, not fallthrough)
     if (platform !== "eudic") {
-      Zotero.debug(`[hover-translate-eudic] unknown platform="${platform}", skipping`);
+      Zotero.debug(
+        `[hover-translate-eudic] unknown platform="${platform}", skipping`,
+      );
       return false;
     }
     const client = createEudicClientFromPrefs();
     if (!client) return false;
     const categoryId = getPref("eudicCategoryId");
+    // 欧路遵循词形设置；墨墨/扇贝仍提交原始表面词形，由平台自行还原。
     const res = await client.addWord(lemma, categoryId);
     ok = res.success;
   }
 
-  // 同步至本地：平台为云端（欧路/扇贝/墨墨）时，若开启「同步至本地」，
-  // 额外将单词写入本地生词表 / Zotero 笔记（词形还原与主平台一致）。
-  if (ok && (platform === "eudic" || platform === "shanbay" || platform === "maimemo")) {
-    const syncMode = getPref("syncToLocal") as string;
-    if (syncMode === "local") {
-      try {
-        const hasResult = !!(translateResult && translateResult.trim());
-        await addWordToLocal({
-          word: lemma,
-          phon: phon || "",
-          exp: translateResult || "",
-          src,
-          status: hasResult ? "" : "failed",
-          tries: hasResult ? 0 : 1,
-        });
-      } catch (e: any) {
+  // 云端主平台成功后，本地镜像写入转入后台。镜像本来就是 best-effort，
+  // 不应让第二次磁盘/数据库写入延迟主平台的 ✓ 反馈；完成后再次刷新面板。
+  if (
+    ok &&
+    (platform === "eudic" || platform === "shanbay" || platform === "maimemo")
+  ) {
+    if (syncMode === "local" || syncMode === "zotero") {
+      void (async () => {
         try {
-          Zotero.debug(`[hover-translate-eudic] syncToLocal local error: ${e?.message || e}`);
-        } catch { /* ignore */ }
-      }
-    } else if (syncMode === "zotero") {
-      try {
-        const hasResult = !!(translateResult && translateResult.trim());
-        await addWordToZoteroNote({
-          title: getNoteTitle(),
-          word: lemma,
-          phon: phon || "",
-          exp: translateResult || "",
-          src,
-          status: hasResult ? "completed" : "failed",
-          tries: hasResult ? 0 : 1,
-        });
-      } catch (e: any) {
-        try {
-          Zotero.debug(`[hover-translate-eudic] syncToLocal zotero error: ${e?.message || e}`);
-        } catch { /* ignore */ }
-      }
+          const hasResult = !!(translateResult && translateResult.trim());
+          const params = {
+            word: lemma,
+            phon: phon || "",
+            exp: translateResult || "",
+            src,
+            status: hasResult
+              ? syncMode === "zotero"
+                ? "completed"
+                : ""
+              : "failed",
+            tries: hasResult ? 0 : 1,
+          };
+          if (syncMode === "local") {
+            await addWordToLocal(params);
+          } else {
+            await addWordToZoteroNote({ title: getNoteTitle(), ...params });
+          }
+          const { refreshAllPanels } = await import("./wordbookPanel");
+          refreshAllPanels();
+        } catch (e: any) {
+          try {
+            Zotero.debug(
+              `[hover-translate-eudic] background syncToLocal error: ${e?.message || e}`,
+            );
+          } catch {
+            /* ignore */
+          }
+        }
+      })();
     }
   }
 
-  // 加词成功后刷新所有窗口（主窗口 + PDF reader）的生词本面板。
-  // 走 Zotero 原生 Notifier("refresh","itempane")，一次刷新所有窗口。
+  // 面板刷新不阻塞加词按钮的 ✓ 反馈；云端未启用镜像时尤其无需等待模块加载。
   if (ok) {
-    try {
-      const { refreshAllPanels } = await import("./wordbookPanel");
-      refreshAllPanels();
-    } catch { /* ignore */ }
+    void import("./wordbookPanel")
+      .then(({ refreshAllPanels }) => refreshAllPanels())
+      .catch(() => {
+        /* best-effort */
+      });
   }
 
   // Sync annotation after successful wordbook add (best-effort, never throws).
@@ -4495,10 +5202,12 @@ async function addWordToEudic(
       try {
         (globalThis as any).Zotero?.debug?.(
           `[hte-ann] hoverTranslate: wordbook add ok, calling syncWordAnnotation, ` +
-          `attachmentID=${annotationCtx.attachmentID}, hasRange=${!!annotationCtx.range}, ` +
-          `hasReader=${!!annotationCtx.reader}`,
+            `attachmentID=${annotationCtx.attachmentID}, hasRange=${!!annotationCtx.range}, ` +
+            `hasReader=${!!annotationCtx.reader}`,
         );
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
       const { syncWordAnnotation } = await import("./annotationSync");
       void syncWordAnnotation({
         attachmentID: annotationCtx.attachmentID,
@@ -4516,40 +5225,57 @@ async function addWordToEudic(
         mouseY: annotationCtx.mouseY,
         pageIndex: annotationCtx.pageIndex,
       });
-    } catch { /* ignore annotation errors */ }
+    } catch {
+      /* ignore annotation errors */
+    }
   } else {
     try {
       (globalThis as any).Zotero?.debug?.(
         `[hte-ann] hoverTranslate: skip sync (ok=${ok}, hasCtx=${!!annotationCtx})`,
       );
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
   // 例句原文写入记忆（M2）：词已成功加入词表时记录 ctx 供背诵弹窗背面
   // 展示「原文」例句。优先用 locate 子系统取完整句子（跨 textLayer 节点，
   // 句子完整）；失败回退 mousemove 时捕获的单节点 contextLine。best-effort。
+  // 性能（v0.3.8）：整体放入后台异步执行，sentenceForWordRect 的 PDF 文本
+  // 扫描不再阻塞调用方的 ✓ 反馈。
   if (ok) {
-    let finalCtx = contextLine || "";
-    try {
-      const rd = (annotationCtx as any)?.reader;
-      const pg = (annotationCtx as any)?.pageIndex;
-      const rects = (annotationCtx as any)?.pdfRects;
-      if (rd && pg != null && rects?.length) {
-        const { sentenceForWordRect } = await import("../locate/sentence-locator");
-        const { getReaderInnerWindow } = await import("../utils/window");
-        const iw = getReaderInnerWindow(rd);
-        if (iw) {
-          const s = await sentenceForWordRect(rd as object, iw, pg, rects);
-          if (s) finalCtx = s;
+    void (async () => {
+      let finalCtx = contextLine || "";
+      try {
+        const rd = (annotationCtx as any)?.reader;
+        const pg = (annotationCtx as any)?.pageIndex;
+        const rects = (annotationCtx as any)?.pdfRects;
+        if (rd && pg != null && rects?.length) {
+          const { sentenceForWordRect } =
+            await import("../locate/sentence-locator");
+          const { getReaderInnerWindow } = await import("../utils/window");
+          const iw = getReaderInnerWindow(rd);
+          if (iw) {
+            const s = await sentenceForWordRect(rd as object, iw, pg, rects);
+            if (s) finalCtx = s;
+          }
+        }
+      } catch {
+        /* keep fallback */
+      }
+      if (finalCtx) {
+        try {
+          const { setWordCtx } = await import("./reciteMemory");
+          // 取词高亮命中的词形（可能含变形），记录供精确高亮
+          void setWordCtx(
+            lemma,
+            finalCtx,
+            (annotationCtx as any)?.annotatedWord,
+          );
+        } catch {
+          /* ignore */
         }
       }
-    } catch { /* keep fallback */ }
-    if (finalCtx) {
-      try {
-        const { setWordCtx } = await import("./reciteMemory");
-        // 取词高亮命中的词形（可能含变形），记录供精确高亮
-        void setWordCtx(lemma, finalCtx, (annotationCtx as any)?.annotatedWord);
-      } catch { /* ignore */ }
-    }
+    })();
   }
   return ok;
 }
@@ -4560,12 +5286,18 @@ async function addWordToEudic(
  * 解析 CSS 颜色字符串为 {r,g,b,a}。支持 #rgb/#rrggbb/rgb()/rgba()。
  * 解析失败返回 null。alpha 缺省为 1。
  */
-function parseRgba(color: string): { r: number; g: number; b: number; a: number } | null {
+function parseRgba(
+  color: string,
+): { r: number; g: number; b: number; a: number } | null {
   const c = String(color || "").trim();
   const hex = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
   if (hex) {
     let h = hex[1];
-    if (h.length === 3) h = h.split("").map((x) => x + x).join("");
+    if (h.length === 3)
+      h = h
+        .split("")
+        .map((x) => x + x)
+        .join("");
     return {
       r: parseInt(h.slice(0, 2), 16),
       g: parseInt(h.slice(2, 4), 16),
@@ -4573,7 +5305,9 @@ function parseRgba(color: string): { r: number; g: number; b: number; a: number 
       a: 1,
     };
   }
-  const rgb = c.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)/i);
+  const rgb = c.match(
+    /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)/i,
+  );
   if (rgb) {
     return {
       r: parseInt(rgb[1]),
@@ -4604,8 +5338,16 @@ function renderedBackgroundLuminance(innerWin: Window): number | null {
     const doc = innerWin.document;
     if (!doc) return null;
     const layers: HTMLElement[] = [];
-    try { if (doc.body) layers.push(doc.body as HTMLElement); } catch { /* ignore */ }
-    try { if (doc.documentElement) layers.push(doc.documentElement as HTMLElement); } catch { /* ignore */ }
+    try {
+      if (doc.body) layers.push(doc.body as HTMLElement);
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (doc.documentElement) layers.push(doc.documentElement as HTMLElement);
+    } catch {
+      /* ignore */
+    }
     for (const el of layers) {
       const bg = innerWin.getComputedStyle(el)?.backgroundColor || "";
       const parsed = parseRgba(bg);
@@ -4614,7 +5356,9 @@ function renderedBackgroundLuminance(innerWin: Window): number | null {
       if (parsed.a < 0.05) continue;
       return rgbLuminance(parsed.r, parsed.g, parsed.b);
     }
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   return null;
 }
 
@@ -4648,9 +5392,8 @@ function isDarkMode(innerWin?: Window): boolean {
   // （修复：阅读模式弹窗恒深色、高亮恒半透明「像覆盖层」）。
   if (innerWin) {
     try {
-      const sdtScheme = innerWin.document?.documentElement?.getAttribute?.(
-        "data-color-scheme",
-      );
+      const sdtScheme =
+        innerWin.document?.documentElement?.getAttribute?.("data-color-scheme");
       if (sdtScheme === "dark") return true;
       if (sdtScheme === "light") return false;
     } catch {
@@ -4743,8 +5486,7 @@ function ensurePopupSpacingStyle(doc: Document) {
   if (doc.getElementById(STYLE_ID)) return;
   const style = doc.createElement("style");
   style.id = STYLE_ID;
-  style.textContent =
-    `#${POPUP_ID}, #${POPUP_ID} *, #${DICT_POPUP_ID}, #${DICT_POPUP_ID} * { letter-spacing: normal; word-spacing: normal; line-height: normal; }`;
+  style.textContent = `#${POPUP_ID}, #${POPUP_ID} *, #${DICT_POPUP_ID}, #${DICT_POPUP_ID} * { letter-spacing: normal; word-spacing: normal; line-height: normal; }`;
   (doc.head ?? doc.documentElement)?.appendChild(style);
 }
 
@@ -4765,8 +5507,7 @@ function getThemeColors(innerWin?: Window) {
       btnBg: "rgba(255,255,255,0.06)",
       btnBorder: "rgba(180,180,180,0.3)",
       divider: "rgba(255,255,255,0.1)",
-      shadow:
-        "0 4px 12px rgba(0,0,0,0.15), 0 0 0 1px rgba(255,255,255,0.30)",
+      shadow: "0 4px 12px rgba(0,0,0,0.15), 0 0 0 1px rgba(255,255,255,0.30)",
     };
   }
   return {
@@ -4789,7 +5530,10 @@ function getThemeColors(innerWin?: Window) {
  * window[theme="dark"] 变化）时只需调用本函数重设根元素变量，
  * 已打开的弹窗即可实时换肤，无需重建 DOM 或重新翻译。
  */
-function applyThemeVars(popup: HTMLElement, tc: ReturnType<typeof getThemeColors>) {
+function applyThemeVars(
+  popup: HTMLElement,
+  tc: ReturnType<typeof getThemeColors>,
+) {
   const s = popup.style;
   s.setProperty("--hte-bg", tc.bg);
   s.setProperty("--hte-border", tc.border);
@@ -4832,7 +5576,8 @@ function injectPopupStyle(innerWin: Window) {
 
 function clearHover(innerWin: Window) {
   // 使飞行中的 highlightHit 任务失效(递增序号),避免其完成后复活已清除的高亮
-  (innerWin as any).__hteHighlightSeq = ((innerWin as any).__hteHighlightSeq || 0) + 1;
+  (innerWin as any).__hteHighlightSeq =
+    ((innerWin as any).__hteHighlightSeq || 0) + 1;
   clearHighlight(innerWin);
   clearPopup(innerWin);
   // 自愈:用户主动放弃(划词/点击弹窗外/非 PDF 区域) → 清空 lastRange,不复活高亮
@@ -4849,11 +5594,18 @@ function clearPopup(innerWin: Window) {
     // 问题2兜底:鼠标仍在弹窗上时销毁(mouseleave 不触发),清联动高亮
     try {
       (el as any).__hteAnchorClear?.();
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     // 断开 ResizeObserver，避免移除后残留观察器
     try {
       const ro = (el as any).__hteResizeObserver as ResizeObserver | undefined;
       ro?.disconnect();
+    } catch {
+      /* ignore */
+    }
+    try {
+      stopAudio();
     } catch {
       /* ignore */
     }

@@ -15,8 +15,18 @@
 
     var HTML_NS = "http://www.w3.org/1999/xhtml";
     var ITEM_H = 32;
+    var _refreshSeq = 0;
+    var _pendingCount = 0;
 
     function $(sel, ctx) { return (ctx || document).querySelector(sel); }
+
+    function setBusy(busy) {
+      _pendingCount = Math.max(0, _pendingCount + (busy ? 1 : -1));
+      var disabled = _pendingCount > 0;
+      document.querySelectorAll("button").forEach(function(btn) {
+        btn.disabled = disabled;
+      });
+    }
 
     function adjustHeight() {
       var count = (window._cats || []).length;
@@ -44,6 +54,7 @@
         li.dataset.index = i;
         li.style.cssText = "padding:6px 10px;cursor:pointer;border-bottom:1px solid rgba(128,128,128,0.15);font-size:13px;";
         li.addEventListener("click", function() {
+          if (_pendingCount) return;
           document.querySelectorAll("#wordbook-list li").forEach(function(el) { el.style.background = ""; });
           this.style.background = "rgba(0,120,215,0.15)";
           $("#selected-id").textContent = c.id;
@@ -58,32 +69,49 @@
 
     function getSelected() {
       var id = $("#selected-id").textContent;
-      var name = $("#selected-name").textContent;
-      if (!id && !name) return null;
-      var idx = (window._cats || []).findIndex(function(c) { return c.id === id && c.name === name; });
-      return idx >= 0 ? window._cats[idx] : null;
+      if (!id) return null;
+      // id 是唯一键；重命名后 name 已改变，不能再要求 id+name 同时匹配。
+      return (window._cats || []).find(function(c) { return c.id === id; }) || null;
     }
 
     async function refreshList() {
+      var seq = ++_refreshSeq;
+      setBusy(true);
       try {
-        window._cats = await api.getCategories();
+        var cats = await api.getCategories();
+        if (seq !== _refreshSeq) return;
+        var selectedID = $("#selected-id").textContent;
+        window._cats = cats;
+        renderList();
+        var selected = cats.find(function(c) { return c.id === selectedID; });
+        if (selected) {
+          $("#selected-name").textContent = selected.name;
+          $("#selected-info").style.display = "";
+        } else {
+          $("#selected-id").textContent = "";
+          $("#selected-name").textContent = "";
+          $("#selected-info").style.display = "none";
+        }
+        adjustHeight();
       } catch (e) {
-        window._cats = [];
+        if (seq === _refreshSeq) alert("获取生词本失败：" + (e.message || "未知错误"));
+      } finally {
+        setBusy(false);
       }
-      renderList();
-      $("#selected-info").style.display = "none";
-      adjustHeight();
     }
 
     async function addWordbook() {
       var name = prompt("请输入新生词本的名称：", "");
-      if (!name) return;
+      if (!name || _pendingCount) return;
+      setBusy(true);
       try {
-        await api.createCategory(name);
-        alert("已添加：" + name);
+        await api.createCategory(name.trim());
+        alert("已添加：" + name.trim());
         await refreshList();
       } catch (e) {
         alert("添加失败：" + (e.message || "未知错误"));
+      } finally {
+        setBusy(false);
       }
     }
 
@@ -91,13 +119,16 @@
       var sel = getSelected();
       if (!sel) { alert("请先点击选择要重命名的生词本。"); return; }
       var newName = prompt("请输入「" + sel.name + "」的新名称：", sel.name);
-      if (!newName || newName === sel.name) return;
+      if (!newName || newName === sel.name || _pendingCount) return;
+      setBusy(true);
       try {
-        await api.renameCategory(sel.id, sel.name, newName);
-        alert("已重命名为：" + newName);
+        await api.renameCategory(sel.id, sel.name, newName.trim());
+        alert("已重命名为：" + newName.trim());
         await refreshList();
       } catch (e) {
         alert("重命名失败：" + (e.message || "未知错误"));
+      } finally {
+        setBusy(false);
       }
     }
 
@@ -105,26 +136,22 @@
       var sel = getSelected();
       if (!sel) { alert("请先点击选择要删除的生词本。"); return; }
       if (!confirm("确认删除生词本「" + sel.name + "」？")) return;
+      setBusy(true);
       try {
         await api.deleteCategory(sel.id, sel.name);
         alert("已删除：" + sel.name);
         await refreshList();
       } catch (e) {
         alert("删除失败：" + (e.message || "未知错误"));
+      } finally {
+        setBusy(false);
       }
     }
 
-    function closeDialog() { window.close(); }
+    function closeDialog() { if (!_pendingCount) window.close(); }
 
     // Init — auto-fetch from API immediately, no manual refresh needed
-    (async function() {
-      try {
-        window._cats = await api.getCategories();
-      } catch (e) {
-        window._cats = [];
-      }
-      renderList();
-    })();
+    void refreshList();
   ]]>
   </script>
 

@@ -121,3 +121,32 @@ SOFTWARE.
 - **欧路 OpenAPI**: https://my.eudic.net/OpenAPI/Authorization — 欧路词典 OpenAPI 授权获取
 
 以上为在线 API 服务，使用遵循其各自的服务条款，无需附带许可证文件。
+
+---
+
+## 8. SPECIALIST NLP Tools / SPECIALIST Lexicon
+
+- **来源**: National Library of Medicine, https://lhncbc.nlm.nih.gov/LSG/Projects/lexicon/current/web/index.html
+- **发布版本与日期**: 2026 annual release；本项目于 2026-11-29 获取并锁定
+- **原始文件**: `LEX_DOC/MISC/inflVars.data`
+- **SHA-256**: `5cc5edc9c56be70fd5e46ea54a6e5f7bb9be56226c8989caa4fc647d46ef11ba`
+- **用途**: 构建随插件分发的 `lemma_dict.json` 与 `lemma_known.json`；运行时不需要 Python 或网络。
+- **条款**: 见随包附带的 `licenses/SPECIALIST-NLP-Terms.txt`。
+
+**修改说明**：原文件不直接打包。构建器仅保留运行时支持的小写字母单词及形容词、副词、名词、动词类别，排除多词词组、专名、符号和其他类别；按 `form + POS + EUI` 分组，同 EUI 拼写变体使用 wordfreq 并以 ECDICT 作为辅助证据选择代表词头；再依据词性顺序、规则关系和 `scripts/lemma_policy.py` 中公开的兼容策略生成一词一结果映射。原始多候选、变体选择、所有新旧差异和独立来源不一致项均输出到 `reports/lemma/`。原始数据的完整转换和过滤逻辑见 `scripts/build_lemma_dict.py`。
+
+## 9. Stanza SPECIALIST converter
+
+- **仓库**: https://github.com/stanfordnlp/stanza
+- **参考文件**: `stanza/utils/datasets/lemma/convert_en_specialist.py`
+- **版权**: Copyright 2019 The Board of Trustees of the Leland Stanford Junior University
+- **许可证**: Apache License 2.0，全文见 `licenses/Apache-2.0.txt`
+- **用途**: 构建器参考其类别映射和单词过滤方法，并增加 EUI 变体归并与本插件的一词一结果策略。不打包 Stanza 运行时或神经模型。
+
+## 10. 构建期校验与排序数据
+
+- **ECDICT**: https://github.com/skywind3000/ECDICT ，MIT；许可全文见 `licenses/ECDICT-MIT.txt`。仅用于构建期词频辅助与独立校验，原始 CSV 不打包。
+- **WordNet 3.0**: https://wordnet.princeton.edu/ ，仅在构建期运行 Morphy 交叉验证，数据库不打包。
+- **wordfreq 3.1.1**: https://github.com/rspeer/wordfreq ，仅用于构建期候选排序，数据包不直接打包。
+
+这些辅助来源均不会静默覆盖 SPECIALIST 主库；差异仅写入验证报告。

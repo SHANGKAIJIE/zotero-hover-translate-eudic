@@ -20,3 +20,12 @@ hover-translate-eudic.xpi
 
 # Backup
 .git.bak/
+.rollback/
+
+# Lemma probe / build scratch
+scripts/.lemma_probe_out/
+scripts/.lemma_sources/
+scripts/.lemma_build/
+reports/lemma/
+src/data/lemma_dict.bnc.bak.json
+winktest/

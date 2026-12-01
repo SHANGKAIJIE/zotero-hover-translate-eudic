@@ -34,6 +34,8 @@ export interface SentenceSegment {
 
 /** 句子切分缓存：PageBundle → (splitOptionsKey → segments)。 */
 const segmentsCache = new WeakMap<PageBundle, Map<string, SentenceSegment[]>>();
+/** 同一页同一句的 rects/words 也不随鼠标变化，避免每帧重复 filter+合并几何。 */
+const locatedSentenceCache = new WeakMap<PageBundle, WeakMap<SentenceSegment, LocatedSentence | null>>();
 
 /** splitOptions 的缓存键（exceptions 顺序无关序列化）。 */
 function splitOptionsKey(splitOptions?: SplitOptions): string {
@@ -119,7 +121,7 @@ export function sentenceAtPoint(
     segments.find(
       (entry) => anchorIndex >= entry.startAnchor && anchorIndex <= entry.endAnchor,
     ) ?? closestSentenceSegment(segments, anchorIndex);
-  return segment ? locatedSentenceFromSegment(bundle, segment) : null;
+  return segment ? cachedLocatedSentence(bundle, segment) : null;
 }
 
 /** 页内第 sentenceIndex 句。 */
@@ -129,7 +131,22 @@ export function sentenceAtIndex(
   splitOptions?: SplitOptions,
 ): LocatedSentence | null {
   const segment = sentenceSegmentsForPage(bundle, splitOptions)[sentenceIndex];
-  return segment ? locatedSentenceFromSegment(bundle, segment) : null;
+  return segment ? cachedLocatedSentence(bundle, segment) : null;
+}
+
+function cachedLocatedSentence(
+  bundle: PageBundle,
+  segment: SentenceSegment,
+): LocatedSentence | null {
+  let cache = locatedSentenceCache.get(bundle);
+  if (!cache) {
+    cache = new WeakMap();
+    locatedSentenceCache.set(bundle, cache);
+  }
+  if (cache.has(segment)) return cache.get(segment)!;
+  const located = locatedSentenceFromSegment(bundle, segment);
+  cache.set(segment, located);
+  return located;
 }
 
 /**

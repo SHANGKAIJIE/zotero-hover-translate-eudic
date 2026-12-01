@@ -17,12 +17,14 @@
 import { setPref } from "../utils/prefs";
 import pkg from "../../package.json";
 
+type SendResponse = (status: number, contentType: string, body: string) => void;
+
 class ShanbayPingEndpoint {
   supportedMethods = ["GET"];
   supportedDataTypes = ["*"];
   permitBookmarklet = false;
 
-  init(_urlObj: any, _data: any, sendResponse: Function) {
+  init(_urlObj: any, _data: any, sendResponse: SendResponse) {
     sendResponse(200, "application/json", JSON.stringify({
       plugin: "hover-translate-eudic",
       version: pkg.version,
@@ -36,7 +38,7 @@ class ShanbayTokenEndpoint {
   supportedDataTypes = ["application/json"];
   permitBookmarklet = false;
 
-  init(data: any, sendResponse: Function) {
+  init(data: any, sendResponse: SendResponse) {
     let body: any;
     if (typeof data === "string") {
       try { body = JSON.parse(data); } catch {
@@ -61,7 +63,7 @@ class MaimemoPingEndpoint {
   supportedDataTypes = ["*"];
   permitBookmarklet = false;
 
-  init(_urlObj: any, _data: any, sendResponse: Function) {
+  init(_urlObj: any, _data: any, sendResponse: SendResponse) {
     sendResponse(200, "application/json", JSON.stringify({
       plugin: "hover-translate-eudic",
       version: pkg.version,
@@ -75,7 +77,7 @@ class MaimemoTokenEndpoint {
   supportedDataTypes = ["application/json"];
   permitBookmarklet = false;
 
-  init(data: any, sendResponse: Function) {
+  init(data: any, sendResponse: SendResponse) {
     let body: any;
     if (typeof data === "string") {
       try { body = JSON.parse(data); } catch {

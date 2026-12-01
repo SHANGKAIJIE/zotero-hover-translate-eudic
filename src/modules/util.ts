@@ -87,7 +87,7 @@ export function wordAtOffset(text: string, offset: number): string | null {
   while ((matches = WORD_RUN.exec(text)) !== null) {
     const start = matches.index;
     const end = start + matches[0].length;
-    if (offset >= start && offset <= end) {
+    if (offset >= start && offset < end) {
       const word = matches[0];
       return word.length >= 1 ? word : null;
     }
@@ -108,7 +108,7 @@ export function wordRangeAtOffset(
   while ((matches = WORD_RUN.exec(text)) !== null) {
     const start = matches.index;
     const end = start + matches[0].length;
-    if (offset >= start && offset <= end) {
+    if (offset >= start && offset < end) {
       const word = matches[0];
       if (word.length >= 1) {
         return { word, start, end };
@@ -125,8 +125,8 @@ export function wordRangeAtOffset(
  * 边界 snap 实现。
  *
  * 与 {@link wordRangeAtOffset} 的关键差异：
- * - `wordRangeAtOffset` 用正则 `[A-Za-z...]+` 匹配，`offset <= end` 条件
- *   使得词尾后一位仍匹配该词 → 词边缘外可能误取。
+ * - `wordRangeAtOffset` 使用严格 `[start, end)` 半开区间，词尾后的空格或
+ *   文本末尾不会误返回前一个单词。
  * - `snapWordAtOffset` 用 `Intl.Segmenter.containing(offset)` 精确判断：
  *   - offset 在词 segment 内（`isWordLike`）→ 取完整词（含连字，用正则
  *     在 segment 范围内匹配确保 U+FB00–FB06 被包含）
@@ -173,7 +173,7 @@ export function snapWordAtOffset(
           while ((m = WORD_RUN.exec(text)) !== null) {
             const s = m.index;
             const e = s + m[0].length;
-            if (offset >= s && offset <= e) {
+            if (offset >= s && offset < e) {
               if (!latinOnly(m[0])) return null;
               return { word: m[0], start: s, end: e };
             }

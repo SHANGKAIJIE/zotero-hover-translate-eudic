@@ -21,13 +21,13 @@ import { loadWords, refreshAllPanels } from "./wordbookPanel";
 import { buildQueue, grade, readRecitePrefs, splitSyllables } from "./recite";
 import {
   loadMemory,
-  saveMemory,
+  mutateMemory,
   todayDueCount,
   localDate,
   type ReciteMemory,
   type ReciteRating,
 } from "./reciteMemory";
-import { playAudio } from "./pronunciation";
+import { playAudio, stopAudio } from "./pronunciation";
 import { getPref, setPref } from "../utils/prefs";
 import { getAllReaders } from "../utils/window";
 import { config } from "../../package.json";
@@ -114,7 +114,9 @@ const RECITE_CSS = `
 function injectReciteStyle(doc: Document): void {
   try {
     doc.getElementById(RECITE_STYLE_ID)?.remove?.();
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
   try {
     const d = doc as any;
     const st: HTMLStyleElement = d.createElementNS
@@ -123,7 +125,9 @@ function injectReciteStyle(doc: Document): void {
     st.id = RECITE_STYLE_ID;
     st.textContent = RECITE_CSS;
     ((doc.head || doc.documentElement) as any)?.append(st);
-  } catch { /* ignore */ }
+  } catch {
+    /* ignore */
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -255,7 +259,9 @@ function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
 const DICT_FETCH_TIMEOUT_MS = 8000;
 
 /** 方案 B：必应词典双语例句。遍历例句区，取第一条长度适中的 .se_li（英句+中译）。 */
-async function fetchBingDictSentence(word: string): Promise<DictSentence | null> {
+async function fetchBingDictSentence(
+  word: string,
+): Promise<DictSentence | null> {
   const url = `https://cn.bing.com/dict/search?q=${encodeURIComponent(word)}`;
   const xhr = await withTimeout(
     Zotero.HTTP.request("GET", url, { responseType: "text" }),
@@ -280,7 +286,9 @@ async function fetchBingDictSentence(word: string): Promise<DictSentence | null>
 }
 
 /** 备选：有道词典 jsonapi 双语例句（sentence-pair 一次拿英文句 + 中文翻译）。 */
-async function fetchYoudaoDictSentence(word: string): Promise<DictSentence | null> {
+async function fetchYoudaoDictSentence(
+  word: string,
+): Promise<DictSentence | null> {
   const url = `https://dict.youdao.com/jsonapi?q=${encodeURIComponent(word)}&doctype=json`;
   const xhr = await withTimeout(
     Zotero.HTTP.request("GET", url, {
@@ -348,15 +356,24 @@ async function translateSentence(text: string): Promise<string> {
 
 /** 原文例句（ctx）的中文译文缓存：文本 → 译文。 */
 const originalCnCache = new Map<string, string>();
+const originalCnPending = new Map<string, Promise<string>>();
 
-/** 翻译原文例句为中文（best-effort，失败返回 ""，缓存避免重复翻译）。 */
+/** 翻译原文例句为中文；缓存与 in-flight Promise 去重，预翻译和翻面共享同一请求。 */
 function fetchOriginalCn(text: string): Promise<string> {
   const hit = originalCnCache.get(text);
   if (hit !== undefined) return Promise.resolve(hit);
-  return translateSentence(text).then((cn) => {
-    originalCnCache.set(text, cn);
-    return cn;
-  });
+  const running = originalCnPending.get(text);
+  if (running) return running;
+  const p = translateSentence(text)
+    .then((cn) => {
+      originalCnCache.set(text, cn);
+      return cn;
+    })
+    .finally(() => {
+      if (originalCnPending.get(text) === p) originalCnPending.delete(text);
+    });
+  originalCnPending.set(text, p);
+  return p;
 }
 
 /**
@@ -366,7 +383,9 @@ function fetchOriginalCn(text: string): Promise<string> {
  *  - 例句源无中文译文时 → 用 pdf-translate 翻译源补中文；
  *  - 最终无论成功与否都写缓存（null = 负缓存），同一词并发请求共享 Promise。
  */
-export async function fetchDictSentence(word: string): Promise<DictSentence | null> {
+export async function fetchDictSentence(
+  word: string,
+): Promise<DictSentence | null> {
   const src = dictSentenceSource();
   // 缓存 key 带 source 前缀：切换「词典例句」来源后 key 变化，立即重新查询（无需重启）
   const key = `${src}:${word.toLowerCase()}`;
@@ -393,7 +412,9 @@ export async function fetchDictSentence(word: string): Promise<DictSentence | nu
         Zotero.debug(
           `[recite] fetchDictSentence: "${word}" 查询异常: ${e?.message || e}`,
         );
-      } catch { /* ignore */ }
+      } catch {
+        /* ignore */
+      }
     }
     dictSentenceCache.set(key, found); // found 为 null 时即负缓存
     try {
@@ -402,13 +423,14 @@ export async function fetchDictSentence(word: string): Promise<DictSentence | nu
           ? `[recite] fetchDictSentence: "${word}" 例句 OK: ${found.en.slice(0, 50)}${found.cn ? " | " + found.cn.slice(0, 20) : ""}`
           : `[recite] fetchDictSentence: "${word}" 无例句（已负缓存）`,
       );
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     dictSentencePending.delete(key);
     return found;
   })();
   dictSentencePending.set(key, p);
   return p;
-
 }
 
 /* ------------------------------------------------------------------ */
@@ -457,12 +479,34 @@ function el(
 /*  主入口                                                             */
 /* ------------------------------------------------------------------ */
 
+let activeReciteMask: HTMLElement | null = null;
+let activeReciteClose: (() => void) | null = null;
+let reciteOpening = false;
+
+/** 全局单例：手动点击与启动提醒同时触发时聚焦已有窗口，不叠加遮罩。 */
 export async function openReciteDialog(): Promise<void> {
+  if (activeReciteMask?.isConnected) {
+    try { activeReciteMask.focus(); } catch { /* ignore */ }
+    return;
+  }
+  if (reciteOpening) return;
+  activeReciteMask = null;
+  reciteOpening = true;
+  try {
+    await openReciteDialogImpl();
+  } finally {
+    reciteOpening = false;
+  }
+}
+
+async function openReciteDialogImpl(): Promise<void> {
   const { platform, words } = await loadWords();
   if (!platform || words.length === 0) {
     try {
       Zotero.getMainWindow()?.alert?.("生词本为空，先添加单词再来背诵吧。");
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     return;
   }
 
@@ -472,7 +516,9 @@ export async function openReciteDialog(): Promise<void> {
   if (queue.length === 0) {
     try {
       Zotero.getMainWindow()?.alert?.("今日没有待背诵的单词。");
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
     return;
   }
 
@@ -484,7 +530,9 @@ export async function openReciteDialog(): Promise<void> {
     const focused = (Services as any)?.focus?.focusedWindow;
     const topWin = focused?.top || (doc.defaultView as any)?.top;
     if (topWin?.document?.documentElement) doc = topWin.document;
-  } catch { /* fall through */ }
+  } catch {
+    /* fall through */
+  }
   if (!doc?.documentElement) {
     doc = Zotero.getMainWindow()?.document ?? (globalThis as any).document;
   }
@@ -509,24 +557,37 @@ export async function openReciteDialog(): Promise<void> {
     try {
       setPref("panelHideExp", prevHideExp);
       refreshAllPanels();
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   };
   if (!prevHideExp) {
     try {
       setPref("panelHideExp", true);
       refreshAllPanels();
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
 
   const overlay = buildOverlay(doc, queue, memory, prefs, restorePanelExp);
+  activeReciteMask = overlay;
   // 挂到 doc 的 documentElement（与添加术语弹窗一致的全屏遮罩）
   try {
     (doc.documentElement || doc.body)?.append(overlay);
   } catch {
-    try { doc.body?.append(overlay); } catch { /* ignore */ }
+    try {
+      doc.body?.append(overlay);
+    } catch {
+      /* ignore */
+    }
   }
   // 把焦点拉到弹窗，保证空格/数字/方向键的 keydown 能被所在窗口捕获
-  try { (overlay as HTMLElement).focus?.(); } catch { /* ignore */ }
+  try {
+    (overlay as HTMLElement).focus?.();
+  } catch {
+    /* ignore */
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -540,7 +601,7 @@ function buildOverlay(
   prefs: ReturnType<typeof readRecitePrefs>,
   restorePanelExp?: () => void,
 ): HTMLElement {
-  let idx = 0;                 // 当前队列下标
+  let idx = 0; // 当前队列下标
   const initialTotal = queue.length; // 初始词数（进度条分母，插回重现不改变它）
   const counters = { good: 0, hard: 0, again: 0 };
   // 打开弹窗时「今日已背」累计（跨会话）；本次会话新增 = completed.size
@@ -563,6 +624,14 @@ function buildOverlay(
   let finished = false;
   // 是否已翻面（拼写模式下背面显示释义，不能靠 back.style 判断）
   let isFlipped = false;
+  let closed = false;
+  // 每次切词、手动发音或关闭都会使旧的自动发音链失效。
+  let speechEpoch = 0;
+  const cancelSpeech = () => {
+    speechEpoch += 1;
+    stopSpeech();
+    stopAudio();
+  };
 
   const mask = el(doc, "div", { class: "hte-recite-mask", tabindex: "-1" });
 
@@ -570,19 +639,48 @@ function buildOverlay(
   const titleMid = el(doc, "span", { class: "hte-recite-title-mid" }, [
     `待复习 ${todayDueCount(memory)} · 新词 ${newCount(queue)}`,
   ]);
-  const closeBtn = el(doc, "span", { class: "hte-recite-close", title: "关闭 (Esc)" }, ["✕"]);
-  const title = el(doc, "div", { class: "hte-recite-title" }, [titleMid, closeBtn]);
+  const closeBtn = el(
+    doc,
+    "span",
+    { class: "hte-recite-close", title: "关闭 (Esc)" },
+    ["✕"],
+  );
+  const title = el(doc, "div", { class: "hte-recite-title" }, [
+    titleMid,
+    closeBtn,
+  ]);
 
   /* ---- 进度条独占一行 ---- */
-  const barIn = el(doc, "div", { class: "hte-recite-bar-in", style: "width:0%" });
+  const barIn = el(doc, "div", {
+    class: "hte-recite-bar-in",
+    style: "width:0%",
+  });
   const bar = el(doc, "div", { class: "hte-recite-bar" }, [barIn]);
 
   /* ---- 已背 X/N（左） + 上一个/下一个（右） ---- */
-  const progressTxt = el(doc, "span", { class: "hte-recite-progress-txt" }, ["已背 ", String(initialTodayCount), " / ", String(initialTodayCount + initialTotal)]);
-  const prevBtn = el(doc, "button", { type: "button", class: "hte-recite-nav-btn", title: "上一个 (←/↑)" }, ["上一个"]);
-  const nextBtn = el(doc, "button", { type: "button", class: "hte-recite-nav-btn", title: "下一个 (→/↓)" }, ["下一个"]);
+  const progressTxt = el(doc, "span", { class: "hte-recite-progress-txt" }, [
+    "已背 ",
+    String(initialTodayCount),
+    " / ",
+    String(initialTodayCount + initialTotal),
+  ]);
+  const prevBtn = el(
+    doc,
+    "button",
+    { type: "button", class: "hte-recite-nav-btn", title: "上一个 (←/↑)" },
+    ["上一个"],
+  );
+  const nextBtn = el(
+    doc,
+    "button",
+    { type: "button", class: "hte-recite-nav-btn", title: "下一个 (→/↓)" },
+    ["下一个"],
+  );
   const nav = el(doc, "div", { class: "hte-recite-nav" }, [prevBtn, nextBtn]);
-  const progressRow = el(doc, "div", { class: "hte-recite-progressrow" }, [progressTxt, nav]);
+  const progressRow = el(doc, "div", { class: "hte-recite-progressrow" }, [
+    progressTxt,
+    nav,
+  ]);
 
   /* ---- 卡片：单词 → 音标 → 分隔线 → 提示/背面 ---- */
   const wordEl = el(doc, "div", { class: "hte-recite-word" });
@@ -594,44 +692,120 @@ function buildOverlay(
     autocomplete: "off",
     spellcheck: "false",
   }) as HTMLInputElement;
-  const accentChip = el(doc, "span", { class: "hte-recite-accent" }, [prefs.accent === "uk" ? "英" : "美"]);
-  const speakBtn = el(doc, "button", { type: "button", class: "hte-recite-speak", title: "发音", style: "color:inherit;" });
+  const accentChip = el(doc, "span", { class: "hte-recite-accent" }, [
+    prefs.accent === "uk" ? "英" : "美",
+  ]);
+  const speakBtn = el(doc, "button", {
+    type: "button",
+    class: "hte-recite-speak",
+    title: "发音",
+    style: "color:inherit;",
+  });
   speakBtn.innerHTML = SPEAKER_SVG;
-  const phonEl = el(doc, "span", { class: "hte-recite-phon", title: "点击发音" });
+  const phonEl = el(doc, "span", {
+    class: "hte-recite-phon",
+    title: "点击发音",
+  });
   // 拼写模式提示（替代音标行，默认隐藏）
-  const metaHint = el(doc, "span", { class: "hte-recite-hint", style: "display:none;" }, ["输入单词拼写，空格/回车翻面"]);
-  const meta = el(doc, "div", { class: "hte-recite-meta" }, [accentChip, phonEl, metaHint, speakBtn]);
+  const metaHint = el(
+    doc,
+    "span",
+    { class: "hte-recite-hint", style: "display:none;" },
+    ["输入单词拼写，空格/回车翻面"],
+  );
+  const meta = el(doc, "div", { class: "hte-recite-meta" }, [
+    accentChip,
+    phonEl,
+    metaHint,
+    speakBtn,
+  ]);
   const divider = el(doc, "div", { class: "hte-recite-divider" });
-  const hintEl = el(doc, "div", { class: "hte-recite-hint" }, ["点击卡片/空格 翻面显示释义"]);
+  const hintEl = el(doc, "div", { class: "hte-recite-hint" }, [
+    "点击卡片/空格 翻面显示释义",
+  ]);
 
   // 背面区（释义 + 例句），翻面时替换提示区
   const expEl = el(doc, "div", { class: "hte-recite-exp" });
-  const sentenceEl = el(doc, "div", { class: "hte-recite-sentence", style: "display:none;" });
-  const back = el(doc, "div", { class: "hte-recite-back", style: "display:none;" }, [expEl, sentenceEl]);
+  const sentenceEl = el(doc, "div", {
+    class: "hte-recite-sentence",
+    style: "display:none;",
+  });
+  const back = el(
+    doc,
+    "div",
+    { class: "hte-recite-back", style: "display:none;" },
+    [expEl, sentenceEl],
+  );
 
-  const card = el(doc, "div", { class: "hte-recite-card" }, [spellInput, wordEl, meta, divider, hintEl, back]);
+  const card = el(doc, "div", { class: "hte-recite-card" }, [
+    spellInput,
+    wordEl,
+    meta,
+    divider,
+    hintEl,
+    back,
+  ]);
 
   // 结束卡片（最后一个词确认后显示）
   const finishStatsEl = el(doc, "div", { class: "hte-recite-finish-stats" });
-  const finishCard = el(doc, "div", {
-    class: "hte-recite-card",
-    style: "display:none;justify-content:center;",
-  }, [
-    el(doc, "div", { class: "hte-recite-word", style: "font-size:22px;" }, ["本次背诵完成"]),
-    finishStatsEl,
-  ]);
+  const finishCard = el(
+    doc,
+    "div",
+    {
+      class: "hte-recite-card",
+      style: "display:none;justify-content:center;",
+    },
+    [
+      el(doc, "div", { class: "hte-recite-word", style: "font-size:22px;" }, [
+        "本次背诵完成",
+      ]),
+      finishStatsEl,
+    ],
+  );
 
   /* ---- 自评区：正面三按钮（认识/模糊/忘记）+ 背面确认按钮 ---- */
-  const goodBtn = el(doc, "button", { type: "button", class: "hte-recite-grade hte-recite-grade-good" }, ["认识(1)"]);
-  const hardBtn = el(doc, "button", { type: "button", class: "hte-recite-grade hte-recite-grade-hard" }, ["模糊(2)"]);
-  const againBtn = el(doc, "button", { type: "button", class: "hte-recite-grade hte-recite-grade-again" }, ["忘记(3)"]);
-  const gradeActions = el(doc, "div", { class: "hte-recite-actions" }, [goodBtn, hardBtn, againBtn]);
+  const goodBtn = el(
+    doc,
+    "button",
+    { type: "button", class: "hte-recite-grade hte-recite-grade-good" },
+    ["认识(1)"],
+  );
+  const hardBtn = el(
+    doc,
+    "button",
+    { type: "button", class: "hte-recite-grade hte-recite-grade-hard" },
+    ["模糊(2)"],
+  );
+  const againBtn = el(
+    doc,
+    "button",
+    { type: "button", class: "hte-recite-grade hte-recite-grade-again" },
+    ["忘记(3)"],
+  );
+  const gradeActions = el(doc, "div", { class: "hte-recite-actions" }, [
+    goodBtn,
+    hardBtn,
+    againBtn,
+  ]);
 
   // 背面确认按钮：记错了(3) 等同「忘记(again)」；下一个(↵) 蓝色 #4FA1DA
-  const wrongBtn = el(doc, "button", { type: "button", class: "hte-recite-grade hte-recite-grade-again" }, ["记错了(3)"]);
-  const nextConfirmBtn = el(doc, "button", { type: "button", class: "hte-recite-grade hte-recite-grade-next" });
+  const wrongBtn = el(
+    doc,
+    "button",
+    { type: "button", class: "hte-recite-grade hte-recite-grade-again" },
+    ["记错了(3)"],
+  );
+  const nextConfirmBtn = el(doc, "button", {
+    type: "button",
+    class: "hte-recite-grade hte-recite-grade-next",
+  });
   nextConfirmBtn.innerHTML = "下一个(" + ENTER_SVG + ")";
-  const confirmActions = el(doc, "div", { class: "hte-recite-actions", style: "display:none;" }, [wrongBtn, nextConfirmBtn]);
+  const confirmActions = el(
+    doc,
+    "div",
+    { class: "hte-recite-actions", style: "display:none;" },
+    [wrongBtn, nextConfirmBtn],
+  );
 
   /* ---- 底部统计：左右分布 ---- */
   const footerLeft = el(doc, "span", {}, [
@@ -640,9 +814,21 @@ function buildOverlay(
   const footerRight = el(doc, "span", {}, [
     `认识 ${initialTodayScores.good} · 模糊 ${initialTodayScores.hard} · 忘记 ${initialTodayScores.again}`,
   ]);
-  const footer = el(doc, "div", { class: "hte-recite-footer" }, [footerLeft, footerRight]);
+  const footer = el(doc, "div", { class: "hte-recite-footer" }, [
+    footerLeft,
+    footerRight,
+  ]);
 
-  const dlg = el(doc, "div", { class: "hte-recite-dlg" }, [title, bar, progressRow, card, finishCard, gradeActions, confirmActions, footer]);
+  const dlg = el(doc, "div", { class: "hte-recite-dlg" }, [
+    title,
+    bar,
+    progressRow,
+    card,
+    finishCard,
+    gradeActions,
+    confirmActions,
+    footer,
+  ]);
   mask.append(dlg);
 
   /* ---------------- 渲染 ---------------- */
@@ -688,15 +874,15 @@ function buildOverlay(
       const tt = t[i] || "";
       const span = el(doc, "span", {});
       if (cc && cc.toLowerCase() === tt.toLowerCase()) {
-        span.textContent = cc;                    // 对
+        span.textContent = cc; // 对
       } else if (cc && !tt) {
-        span.textContent = cc;                    // 漏写
+        span.textContent = cc; // 漏写
         span.className = "hte-recite-diff-miss";
       } else if (!cc && tt) {
-        span.textContent = tt;                    // 多写
+        span.textContent = tt; // 多写
         span.className = "hte-recite-diff-bad";
       } else {
-        span.textContent = cc;                    // 错（显示正确字符）
+        span.textContent = cc; // 错（显示正确字符）
         span.className = "hte-recite-diff-bad";
       }
       wordEl.append(span);
@@ -715,7 +901,9 @@ function buildOverlay(
     try {
       const win = (doc.defaultView ?? Zotero.getMainWindow()) as any;
       win?.speechSynthesis?.cancel();
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
   }
   /**
    * 例句发音（国内优先，Google 兜底）：
@@ -723,24 +911,33 @@ function buildOverlay(
    *  2) Google translate_tts（需梯子）——匿名 XHR 下载绕 chrome:// Referer 的 400
    */
   /** Google TTS 兜底：匿名 XHR 下载（绕 chrome:// Referer 的 400）→ blob 播放。 */
-  async function speakGoogle(text: string, rate: number): Promise<void> {
+  async function speakGoogle(text: string, rate: number, epoch: number): Promise<void> {
     const lang = (getPref("eudicLanguage" as any) as string) || "en";
-    const url =
-      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(text)}`;
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(lang)}&q=${encodeURIComponent(text)}`;
     try {
       const xhr = await Zotero.HTTP.request("GET", url, {
         responseType: "arraybuffer",
         anon: true,
         timeout: 8000,
       } as any);
-      if (xhr?.response) {
+      if (xhr?.response && !closed && epoch === speechEpoch) {
         const blob = new Blob([xhr.response], { type: "audio/mpeg" });
-        playAudio([URL.createObjectURL(blob)], undefined, undefined, undefined, rate);
+        playAudio(
+          [URL.createObjectURL(blob)],
+          undefined,
+          undefined,
+          undefined,
+          rate,
+        );
       }
     } catch (e: any) {
       try {
-        Zotero.debug(`[recite] speakGoogle download failed: ${e?.message || e}`);
-      } catch { /* ignore */ }
+        Zotero.debug(
+          `[recite] speakGoogle download failed: ${e?.message || e}`,
+        );
+      } catch {
+        /* ignore */
+      }
     }
   }
 
@@ -751,8 +948,9 @@ function buildOverlay(
    *  3) Google translate_tts（需梯子）
    * 语速用 reciteSentenceSpeakRate（独立于单词 reciteSpeakRate）。
    */
-  async function speakText(text: string): Promise<void> {
-    if (!text) return;
+  async function speakText(text: string, epoch = speechEpoch): Promise<void> {
+    if (!text || closed || epoch !== speechEpoch) return;
+    stopAudio();
     const sr = prefs.sentenceSpeakRate;
     const ttsRate = sr === "slow" ? 0.8 : sr === "fast" ? 1.2 : 1;
     const audioRate = sr === "slow" ? 0.75 : sr === "fast" ? 1.25 : 1;
@@ -767,19 +965,29 @@ function buildOverlay(
         win.speechSynthesis.speak(u);
         return;
       }
-    } catch { /* fall through */ }
+    } catch {
+      /* fall through */
+    }
 
     // 2) 有道 dictvoice 整句（失败自动切 Google）
     const type = prefs.accent === "uk" ? "1" : "2";
-    const audio = encodeURIComponent(text.replace(/\s+/g, "+")).replace(/%2B/g, "+");
+    const audio = encodeURIComponent(text.replace(/\s+/g, "+")).replace(
+      /%2B/g,
+      "+",
+    );
     const youdao = `https://dict.youdao.com/dictvoice?audio=${audio}&type=${type}&le=eng`;
-    let googleTried = false;
-    playAudio([youdao], undefined, undefined, (playing) => {
-      if (!playing && !googleTried) {
-        googleTried = true;
-        void speakGoogle(text, audioRate);
-      }
-    }, audioRate);
+    playAudio(
+      [youdao],
+      undefined,
+      undefined,
+      undefined,
+      audioRate,
+      () => {
+        if (!closed && epoch === speechEpoch) {
+          void speakGoogle(text, audioRate, epoch);
+        }
+      },
+    );
   }
 
   /** 例句发音小喇叭按钮：点击朗读传入的例句文本。 */
@@ -792,7 +1000,10 @@ function buildOverlay(
     spk.innerHTML = SPEAKER_SVG;
     spk.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      speakText(text);
+      const epoch = ++speechEpoch;
+      stopSpeech();
+      stopAudio();
+      void speakText(text, epoch);
     });
     return spk;
   }
@@ -803,7 +1014,11 @@ function buildOverlay(
    * （study→studies/studied）、单音节 CVC 双写尾辅音（stop→stopped）、
    * 常见不规则变形（IRREGULAR_FORMS）。字母边界断言避免 "candy" 误命中 "and"。
    */
-  function highlightSentenceText(text: string, word: string, hitWord?: string): (string | Node)[] {
+  function highlightSentenceText(
+    text: string,
+    word: string,
+    hitWord?: string,
+  ): (string | Node)[] {
     if (!word) return [doc.createTextNode(text)];
     const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const patterns: string[] = [];
@@ -830,7 +1045,10 @@ function buildOverlay(
         patterns.push(f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
       }
     }
-    const re = new RegExp(`(?<![A-Za-z])(${patterns.join("|")})(?![A-Za-z])`, "gi");
+    const re = new RegExp(
+      `(?<![A-Za-z])(${patterns.join("|")})(?![A-Za-z])`,
+      "gi",
+    );
     const parts = text.split(re);
     const out: (string | Node)[] = [];
     parts.forEach((p, i) => {
@@ -846,7 +1064,12 @@ function buildOverlay(
   function fillDictSentence(ds: DictSentence | null, word: string): void {
     sentenceEl.textContent = "";
     if (!ds || !ds.en) return;
-    const chip = el(doc, "span", { class: "hte-recite-chip hte-recite-chip-dict" }, ["词典"]);
+    const chip = el(
+      doc,
+      "span",
+      { class: "hte-recite-chip hte-recite-chip-dict" },
+      ["词典"],
+    );
     sentenceEl.append(
       chip,
       sentenceSpeakBtn(ds.en),
@@ -862,9 +1085,19 @@ function buildOverlay(
   }
 
   /** 例句区填充原文例句（chip + 发音按钮 + 文本，命中词/当前单词高亮；cn 为中文译文，可空）。 */
-  function fillOriginalSentence(text: string, word: string, cn?: string, hitWord?: string): void {
+  function fillOriginalSentence(
+    text: string,
+    word: string,
+    cn?: string,
+    hitWord?: string,
+  ): void {
     sentenceEl.textContent = "";
-    const chip = el(doc, "span", { class: "hte-recite-chip hte-recite-chip-original" }, ["原文"]);
+    const chip = el(
+      doc,
+      "span",
+      { class: "hte-recite-chip hte-recite-chip-original" },
+      ["原文"],
+    );
     sentenceEl.append(
       chip,
       sentenceSpeakBtn(text),
@@ -880,10 +1113,14 @@ function buildOverlay(
   }
 
   /** 显示原文例句 + 异步补中文译文（best-effort，翻译完成后回填）。 */
-  function fillOriginalWithCn(text: string, word: string, hitWord?: string): void {
+  function fillOriginalWithCn(
+    text: string,
+    word: string,
+    hitWord?: string,
+  ): void {
     fillOriginalSentence(text, word, undefined, hitWord);
     void fetchOriginalCn(text).then((cn) => {
-      if (!cn || finished) return;
+      if (!cn || finished || closed) return;
       if (queue[idx]?.word.toLowerCase() === word.toLowerCase()) {
         fillOriginalSentence(text, word, cn, hitWord);
       }
@@ -920,7 +1157,7 @@ function buildOverlay(
       sentenceEl.textContent = "例句查询中…";
       sentenceEl.style.display = "block";
       void fetchDictSentence(item.word).then((ds) => {
-        const still = !finished && queue[idx]?.word.toLowerCase() === wordKey;
+        const still = !finished && !closed && queue[idx]?.word.toLowerCase() === wordKey;
         if (!still) return;
         if (ds) {
           fillDictSentence(ds, item.word);
@@ -948,7 +1185,7 @@ function buildOverlay(
 
   /** 正面：原词 + 提示，背面隐藏。拼写模式下为「输入框 + 释义提示」。 */
   function showFront(): void {
-    stopSpeech();
+    cancelSpeech();
     const item = queue[idx];
     if (!item) return;
     isFlipped = false;
@@ -964,7 +1201,7 @@ function buildOverlay(
     if (spelling) {
       spellInput.value = "";
     } else {
-      renderWord(item.word, null);                // 正面不拆分
+      renderWord(item.word, null); // 正面不拆分
       hintEl.textContent = "点击卡片/空格 翻面显示释义";
     }
 
@@ -986,7 +1223,11 @@ function buildOverlay(
       // 延迟聚焦：首次打开时元素尚未挂载到 DOM，同步 focus 无效；
       // 挂载后 mask.focus() 会抢走焦点，setTimeout 保证在其后执行
       setTimeout(() => {
-        try { spellInput.focus(); } catch { /* ignore */ }
+        try {
+          spellInput.focus();
+        } catch {
+          /* ignore */
+        }
       }, 0);
     }
   }
@@ -1042,29 +1283,28 @@ function buildOverlay(
    * 原因：playAudio 单例化，新播放会先停掉旧播放，若直接并发调用例句会打断单词音。
    */
   function speakBackAuto(): void {
+    const epoch = speechEpoch;
     const playWord = prefs.autoSpeakWord && prefs.autoSpeakAfter;
-    // 例句自动发音需「显示例句」开启（例句区隐藏时不念例句）
     const playSentence = prefs.autoSpeakSentence && prefs.showSentence;
     const item = queue[idx];
     if (!playSentence) {
-      // 仅单词自动发音：保持原行为
-      if (playWord && item) speak();
+      if (playWord && item) speak(false);
       return;
     }
     if (!playWord || !item) {
-      // 仅例句自动发音 / 无词项：直接播例句
       speakSentence();
       return;
     }
-    // 单词 + 例句都开：先播单词，播放结束回调里再播例句
-    let done = false; // 防重入（onPlaying(false) 可能被多次触发）
-    const rate = prefs.speakRate === "slow" ? 0.75 : prefs.speakRate === "fast" ? 1.25 : 1;
+    let done = false;
+    const rate =
+      prefs.speakRate === "slow" ? 0.75 : prefs.speakRate === "fast" ? 1.25 : 1;
     playAudio(
       buildReciteAudioUrls(item.word, prefs.accent),
       undefined,
       undefined,
       (playing) => {
-        if (!playing && !done) {
+        // 正常结束才串联例句；手动发音、切词、翻回正面和关闭均使 epoch 失效。
+        if (!playing && !done && !closed && epoch === speechEpoch && isFlipped) {
           done = true;
           speakSentence();
         }
@@ -1073,35 +1313,57 @@ function buildOverlay(
     );
   }
 
-  function speak(): void {
-    stopSpeech(); // 播单词前停止例句发音
+  function speak(manual = true): void {
+    if (manual) {
+      speechEpoch += 1;
+      stopAudio();
+    }
+    stopSpeech();
     const item = queue[idx];
     if (item) {
       try {
         Zotero.debug(
           `[recite] speak word=${item.word} autoWord=${prefs.autoSpeakWord} autoBefore=${prefs.autoSpeakBefore}`,
         );
-      } catch { /* ignore */ }
-      const rate = prefs.speakRate === "slow" ? 0.75 : prefs.speakRate === "fast" ? 1.25 : 1;
-      playAudio(buildReciteAudioUrls(item.word, prefs.accent), undefined, undefined, undefined, rate);
+      } catch {
+        /* ignore */
+      }
+      const rate =
+        prefs.speakRate === "slow"
+          ? 0.75
+          : prefs.speakRate === "fast"
+            ? 1.25
+            : 1;
+      playAudio(
+        buildReciteAudioUrls(item.word, prefs.accent),
+        undefined,
+        undefined,
+        undefined,
+        rate,
+      );
     }
   }
 
   /** 例句发音：原文模式念 ctx；词典模式念词典例句的英文句（未缓存则等待查询，失败回退 ctx）。 */
   function speakSentence(): void {
-    if (!prefs.showSentence) return; // 「显示例句」关闭时不念例句
+    if (!prefs.showSentence || closed) return;
+    const epoch = speechEpoch;
     const item = queue[idx];
     if (!item) return;
-    // 词典例句发音（缓存命中直接念，key 带 source；未命中等待现查）
+    const stillCurrent = () =>
+      !closed && epoch === speechEpoch && queue[idx] === item;
     const speakDict = () => {
-      const cached = dictSentenceCache.get(`${dictSentenceSource()}:${item.word.toLowerCase()}`);
+      const cached = dictSentenceCache.get(
+        `${dictSentenceSource()}:${item.word.toLowerCase()}`,
+      );
       if (cached) {
-        speakText(cached.en);
+        if (stillCurrent()) void speakText(cached.en, epoch);
         return;
       }
       void fetchDictSentence(item.word).then((ds) => {
-        if (ds?.en) speakText(ds.en);
-        else if (item.ctx) speakText(item.ctx); // 词典例句彻底失败才回退原文
+        if (!stillCurrent()) return;
+        if (ds?.en) void speakText(ds.en, epoch);
+        else if (item.ctx) void speakText(item.ctx, epoch);
       });
     };
     // 词典模式，或原文模式但该词无 ctx → 走词典例句发音（自动回退）
@@ -1110,7 +1372,7 @@ function buildOverlay(
       return;
     }
     // original 且有 ctx：念原文句
-    speakText(item.ctx);
+    if (stillCurrent()) void speakText(item.ctx, epoch);
   }
 
   /** 落盘一个最终评分：去重更新 counters（重评时先撤销旧计数），并写 FSRS 记忆。 */
@@ -1122,7 +1384,13 @@ function buildOverlay(
     if (prev) counters[prev] -= 1;
     counters[rating] += 1;
     graded.set(key, rating);
-    void grade(item.word, rating, memory, prefs);
+    void grade(item.word, rating, memory, prefs).catch((e) => {
+      try {
+        Zotero.debug(`[recite] save grade failed: ${e?.message || e}`);
+      } catch {
+        /* ignore */
+      }
+    });
     updateFooter();
   }
 
@@ -1173,6 +1441,7 @@ function buildOverlay(
   }
 
   function finish(): void {
+    cancelSpeech();
     finished = true;
     // 隐藏正常卡片与正面评分按钮，显示结束卡片
     card.style.display = "none";
@@ -1185,7 +1454,9 @@ function buildOverlay(
     confirmActions.style.display = "flex";
     finishStatsEl.textContent = "";
     finishStatsEl.append(
-      el(doc, "div", {}, [`认识 ${initialTodayScores.good + counters.good} · 模糊 ${initialTodayScores.hard + counters.hard} · 忘记 ${initialTodayScores.again + counters.again}`]),
+      el(doc, "div", {}, [
+        `认识 ${initialTodayScores.good + counters.good} · 模糊 ${initialTodayScores.hard + counters.hard} · 忘记 ${initialTodayScores.again + counters.again}`,
+      ]),
       el(doc, "div", {}, [`连续背诵 ${memory.stats.streak} 天`]),
     );
     renderProgress(); // 进度拉满 100% + 更新进度文案与底部统计（footer 保持与其他卡片一致）
@@ -1256,26 +1527,59 @@ function buildOverlay(
     (ev.currentTarget as HTMLElement)?.blur?.();
     fn();
   };
-  goodBtn.addEventListener("click", blurThen(() => pickRating("good")));
-  hardBtn.addEventListener("click", blurThen(() => pickRating("hard")));
-  againBtn.addEventListener("click", blurThen(() => pickRating("again")));
-  wrongBtn.addEventListener("click", blurThen(() => confirm("again")));
-  nextConfirmBtn.addEventListener("click", blurThen(() => {
-    if (finished) { close(); return; }
-    if (pendingRating) confirm(pendingRating);
-  }));
-  prevBtn.addEventListener("click", blurThen(() => move(-1)));
-  nextBtn.addEventListener("click", blurThen(() => move(1)));
+  goodBtn.addEventListener(
+    "click",
+    blurThen(() => pickRating("good")),
+  );
+  hardBtn.addEventListener(
+    "click",
+    blurThen(() => pickRating("hard")),
+  );
+  againBtn.addEventListener(
+    "click",
+    blurThen(() => pickRating("again")),
+  );
+  wrongBtn.addEventListener(
+    "click",
+    blurThen(() => confirm("again")),
+  );
+  nextConfirmBtn.addEventListener(
+    "click",
+    blurThen(() => {
+      if (finished) {
+        close();
+        return;
+      }
+      if (pendingRating) confirm(pendingRating);
+    }),
+  );
+  prevBtn.addEventListener(
+    "click",
+    blurThen(() => move(-1)),
+  );
+  nextBtn.addEventListener(
+    "click",
+    blurThen(() => move(1)),
+  );
 
   // 键盘监听绑定到遮罩实际挂载的窗口（doc.defaultView），而非固定主窗口，
   // 保证在独立 PDF 窗口打开背诵时键盘（空格/1/2/3/方向键/Esc）仍可捕获。
   const win = (doc.defaultView as Window | null) ?? Zotero.getMainWindow();
   const close = () => {
-    stopSpeech();
+    if (closed) return;
+    closed = true;
+    cancelSpeech();
+    if (activeReciteMask === mask) activeReciteMask = null;
+    if (activeReciteClose === close) activeReciteClose = null;
     win?.removeEventListener?.("keydown", onKey, true);
     mask.remove();
-    try { restorePanelExp?.(); } catch { /* ignore */ }
+    try {
+      restorePanelExp?.();
+    } catch {
+      /* ignore */
+    }
   };
+  activeReciteClose = close;
   closeBtn.addEventListener("click", close);
   mask.addEventListener("click", (ev) => {
     if (ev.target === mask) close();
@@ -1283,25 +1587,58 @@ function buildOverlay(
 
   // 键盘：空格翻面、1/2/3 评分（正面）、3/4 确认（背面）、方向键导航、Esc 关闭
   const onKey = (ev: KeyboardEvent) => {
-    if (ev.key === "Escape") { close(); return; }
-    if (finished) {
-      // 结束卡片：回车（完成按钮快捷键）也可关闭
-      if (ev.key === "Enter") { ev.preventDefault(); close(); return; }
+    if (closed) return;
+    const handled = () => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    if (ev.key === "Escape") {
+      handled();
+      close();
       return;
     }
-    if (ev.key === " ") { ev.preventDefault(); flip(); return; }
-    if (pendingRating === null) {
-      // 正面：1/2/3 评分
-      if (ev.key === "1") { pickRating("good"); return; }
-      if (ev.key === "2") { pickRating("hard"); return; }
-      if (ev.key === "3") { pickRating("again"); return; }
-    } else {
-      // 背面：3=记错了（仅 good/hard 时），回车=下一个
-      if (ev.key === "3" && pendingRating !== "again") { confirm("again"); return; }
-      if (ev.key === "Enter") { ev.preventDefault(); confirm(pendingRating); return; }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    // 拼写输入框保留字符输入和方向键编辑；仅 Space/Enter 翻面、Esc 关闭。
+    if (ev.target === spellInput && ![" ", "Enter"].includes(ev.key)) return;
+    if (finished) {
+      if (ev.key === "Enter") {
+        handled();
+        close();
+      }
+      return;
     }
-    if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") { ev.preventDefault(); move(-1); return; }
-    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") { ev.preventDefault(); move(1); return; }
+    if (ev.key === " ") {
+      handled();
+      flip();
+      return;
+    }
+    if (pendingRating === null) {
+      if (ev.key === "1" || ev.key === "2" || ev.key === "3") {
+        handled();
+        pickRating(ev.key === "1" ? "good" : ev.key === "2" ? "hard" : "again");
+        return;
+      }
+    } else {
+      if (ev.key === "3" && pendingRating !== "again") {
+        handled();
+        confirm("again");
+        return;
+      }
+      if (ev.key === "Enter") {
+        handled();
+        confirm(pendingRating);
+        return;
+      }
+    }
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") {
+      handled();
+      move(-1);
+      return;
+    }
+    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") {
+      handled();
+      move(1);
+    }
   };
   win?.addEventListener?.("keydown", onKey, true);
 
@@ -1323,6 +1660,16 @@ function formatPhon(phon: string): string {
   const t = phon.trim();
   if (t.startsWith("/") && t.endsWith("/")) return t;
   return `/${t}/`;
+}
+
+/** 插件卸载时关闭活动背诵窗口，停止音频并恢复侧边栏释义显示。 */
+export function closeActiveReciteDialog(): void {
+  if (activeReciteClose) {
+    activeReciteClose();
+    return;
+  }
+  activeReciteMask?.remove();
+  activeReciteMask = null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1362,8 +1709,10 @@ export async function maybeAutoOpenRecite(): Promise<void> {
     const today = localDate();
     if (memory.stats.lastRemindDay === today) return;
     if (!(await hasDueWords())) return; // 今日无待背单词，不弹也不标记
-    memory.stats.lastRemindDay = today;
-    await saveMemory(memory);
+    await mutateMemory((latest) => {
+      latest.stats.lastRemindDay = today;
+      return true;
+    });
     void openReciteDialog();
   }
 }

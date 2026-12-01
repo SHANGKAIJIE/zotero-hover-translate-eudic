@@ -46,7 +46,8 @@ const ZH_POS_WORDS =
  * 用于让 FreeDictAPI / Cambridge 的纯 IPA 音标行（如 "həˈloʊ,hɛˈloʊ"）
  * 通过 isPhoneticLine 检测。英文句子/定义含 "/" 等字符会被排除。
  */
-const IPA_LINE_CHARS = "a-zA-Z\\u0250-\\u02AF\\u02B0-\\u02FF\\u0300-\\u036F,.;:\\s-";
+const IPA_LINE_CHARS =
+  "a-zA-Z\\u0250-\\u02AF\\u02B0-\\u02FF\\u0300-\\u036F,.;:\\s-";
 
 function isPhoneticLine(l) {
   return (
@@ -54,8 +55,7 @@ function isPhoneticLine(l) {
     /^(英|美)\s*[\[/(]/.test(l) ||
     /^(uk|us)\s*[/'\[(]/.test(l) ||
     // /ˈ.../、[ˈ...]、(ˈ.../) 音标行
-    (/^[/\[(]/.test(l) &&
-      /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(l)) ||
+    (/^[/\[(]/.test(l) && /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(l)) ||
     // "uk ˈkɒmpjʊtə" 等"语言前缀 + 音标"形式
     (/^[a-z]+ /i.test(l) &&
       /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑ]/.test(l) &&
@@ -63,11 +63,11 @@ function isPhoneticLine(l) {
     // 纯 IPA 行（FreeDictAPI 的 "həˈloʊ,hɛˈloʊ" / 剑桥的 "kæt"）
     // 条件：行仅由字母+IPA+基础标点组成，且至少含一个 IPA 字符，无中文，
     //       无句末标点，长度 < 80（避免误判长英文句子）
-    new RegExp(`^[${IPA_LINE_CHARS}]+$`, "i").test(l) &&
+    (new RegExp(`^[${IPA_LINE_CHARS}]+$`, "i").test(l) &&
       /[ˈˌəɜɪʊɔɒæɛʌθðʃʒŋɡʔɑɝɚɘɵɤɨ]/.test(l) &&
       !/[一-龥]/.test(l) &&
       !/[.!?]$/.test(l) &&
-      l.length < 80
+      l.length < 80)
   );
 }
 
@@ -83,7 +83,10 @@ function isBarePosLine(l) {
 /** 剥离行首 POS 前缀（英文 + 中文），同时消费紧随其后的 [bracket] 标记（如科林斯 [count]）。 */
 function stripPosPrefix(l) {
   // 英文 POS：word boundary, optional [bracket], optional dot, optional space
-  const en = l.replace(new RegExp(`^(${POS_WORDS})\\b(?:\\[[^\\]]*\\])?\\.?\\s*`, "i"), "");
+  const en = l.replace(
+    new RegExp(`^(${POS_WORDS})\\b(?:\\[[^\\]]*\\])?\\.?\\s*`, "i"),
+    "",
+  );
   if (en !== l) return en;
   // 中文 POS：中文无 \b，可选 [bracket]，可选空格
   return l.replace(
@@ -105,18 +108,27 @@ function cleanDefinition(r, jp) {
   } while (r !== prev);
 
   if (jp || /[一-龥぀-ヿ]/.test(r)) {
-    r = r.split(/[:：;；|、,，\s]+/)[0].trim();
+    const hasEllipsis = /(?:\.{3}|…)/.test(r);
+    r = hasEllipsis
+      ? r.split(/[:：;；|、,，]+/)[0].trim()
+      : r.split(/[:：;；|、,，\s]+/)[0].trim();
   } else {
     r = r.split(/[;；|]/)[0].trim();
   }
-  r = r.replace(/\s*[(（\[][^)）\]]+[)）\]]\s*/g, " ").replace(/\s+/g, " ").trim();
+  r = r
+    .replace(/\s*[(（\[][^)）\]]+[)）\]]\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return r;
 }
 
 function extractFirstDefinition(dict, service) {
   if (!dict) return "";
   const svc = String(service || "").toLowerCase();
-  const lines = dict.replace(/\r/g, "").split("\n").map((l) => l.trim());
+  const lines = dict
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((l) => l.trim());
 
   // Weblio（en-ja）专用：标题「意味・対訳」后可能直接接全部释义
   if (svc.includes("weblio")) {
@@ -211,7 +223,8 @@ const cases = [
   {
     service: "haicidict",
     word: "make",
-    result: "v. 做；制造；使得；赚（钱）；成功；达成\nn. 性格；式样；制造；生产量\n",
+    result:
+      "v. 做；制造；使得；赚（钱）；成功；达成\nn. 性格；式样；制造；生产量\n",
     expect: "做",
     note: "海词 make 实际：'v. 做；制造...' 首义是 '做'",
   },
@@ -226,8 +239,7 @@ const cases = [
   {
     service: "collinsdict",
     word: "changing",
-    result:
-      "形容词\n(world, attitudes, role)日新月异的 [rì xīn yuè yì de]",
+    result: "形容词\n(world, attitudes, role)日新月异的 [rì xīn yuè yì de]",
     expect: "日新月异的",
     note: "REPORTED BUG: '形容词' not in POS_WORDS",
   },
@@ -297,8 +309,7 @@ const cases = [
   {
     service: "webliodict",
     word: "change",
-    result:
-      "意味・対訳:変化 変更 両替 釣り銭 異変 推移 変色 異動 変遷 為替",
+    result: "意味・対訳:変化 変更 両替 釣り銭 異変 推移 変色 異動 変遷 為替",
     expect: "変化",
     note: "Weblio change: 专用提取",
   },
@@ -306,8 +317,7 @@ const cases = [
   {
     service: "collinsdict",
     word: "beautiful",
-    result:
-      "形容词\n(very) 美丽的；漂亮的\n[example] a beautiful day",
+    result: "形容词\n(very) 美丽的；漂亮的\n[example] a beautiful day",
     expect: "美丽的",
     note: "科林斯 beautiful: leading '(very)' stripped → 取 '美丽的'",
   },
@@ -378,14 +388,16 @@ const cases = [
   {
     service: "cambridgedict",
     word: "fast",
-    result: "adjective\n\t1.moving quickly\n\t\t快的，迅速的\n\t2.taking a short time\n\t\t迅速的",
+    result:
+      "adjective\n\t1.moving quickly\n\t\t快的，迅速的\n\t2.taking a short time\n\t\t迅速的",
     expect: "快的",
     note: "剑桥 fast: skip 数字+英文行，取中文释义",
   },
   {
     service: "freedictionaryapi",
     word: "world",
-    result: "wɜːrld\n[noun] the earth, together with all of its countries and peoples",
+    result:
+      "wɜːrld\n[noun] the earth, together with all of its countries and peoples",
     expect: "the earth, together with all of its countries and peoples",
     note: "FreeDictAPI world: 纯 IPA 行 'wɜːrld' 识别为音标，取 [noun] 定义",
   },
@@ -471,14 +483,16 @@ const cases = [
   {
     service: "collinsdict",
     word: "increase_nospace",
-    result: "名词[count] 增长 [zēngzhǎng]a sharp increase in productivity  生产率的急剧增长",
+    result:
+      "名词[count] 增长 [zēngzhǎng]a sharp increase in productivity  生产率的急剧增长",
     expect: "增长",
     note: "科林斯 'POS[count]'（POS 和 [ 之间无空格）需正确剥离",
   },
   {
     service: "collinsdict",
     word: "english",
-    result: "名词[U] (subject) 英语 [yīngyǔ]\n形容词 (relating to England) 英格兰的 [yīnggélán de]",
+    result:
+      "名词[U] (subject) 英语 [yīngyǔ]\n形容词 (relating to England) 英格兰的 [yīnggélán de]",
     expect: "英语",
     note: "科林斯 '名词[U] (subject) 英语' — 复合 [U] 可数性标记",
   },
@@ -486,7 +500,8 @@ const cases = [
   {
     service: "collinsdict",
     word: "wake",
-    result: "动词短语\n1. (stop sleeping) 醒来 [xǐnglái]\n2. (cause to stop sleeping) 唤醒 [huànxǐng]",
+    result:
+      "动词短语\n1. (stop sleeping) 醒来 [xǐnglái]\n2. (cause to stop sleeping) 唤醒 [huànxǐng]",
     expect: "醒来",
     note: "科林斯 '动词短语' 作为整行 POS（复合中文 POS）",
   },
@@ -496,6 +511,20 @@ const cases = [
     result: "不及物动词\n1. (rely) 依赖 [yīlài]\n2. (vary) 取决于 [qǔjuéyú]",
     expect: "依赖",
     note: "科林斯 '不及物动词' 复合中文 POS 行",
+  },
+  {
+    service: "haicidict",
+    word: "among",
+    result: "prep. 在 ... 之中；...之一\n",
+    expect: "在 ... 之中",
+    note: "省略号搭配结构不能按空格截断；分号后的下一义项仍省略",
+  },
+  {
+    service: "haicidict",
+    word: "between",
+    result: "prep. 在…之间；在…中间\n",
+    expect: "在…之间",
+    note: "中文省略号同样保留搭配结构",
   },
 ];
 
