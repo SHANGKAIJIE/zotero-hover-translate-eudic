@@ -2601,6 +2601,26 @@ async function highlightHit(
     return null;
   }
 
+  // 换词同步失效（2026-12-01 高亮粘滞修复）：目标已切换到另一个单词实例时，
+  // 在首个 await 之前【同步】撤下旧高亮并清掉上一词的 C 结果，不等新定位完成。
+  //  1. 视觉：冷缓存 / 慢定位期间旧词高亮不再继续显示（旧实现要等新定位成功
+  //     后才在 applyHighlight 内清除）；
+  //  2. 归属：残留的 __hteLastLocated / __hteCachedC 否则会被 gapKeep 与
+  //     「锁定缓存沿用」分支当作上一词结果复用给新词；
+  //  3. 自愈：此处已同步写入新 __hteLastRange，再清空 located，自愈 observer
+  //     不会看到「新 range + 旧 located」的混用状态。
+  // 同一实例内重入（离词后回到同词、seq 过期后重新发起）不清理，避免闪烁；
+  // 实例判定与下方 reuseApplied 使用同一个 isSameWordInstance，口径一致。
+  {
+    const w = innerWin as any;
+    if (!isSameWordInstance(w.__hteLastAppliedHit, hit)) {
+      clearHighlight(innerWin);
+      w.__hteLastAppliedHit = null;
+      w.__hteLastLocated = null;
+      w.__hteCachedC = null;
+    }
+  }
+
   let located: LocatedWord | null = null;
   try {
     // 传鼠标坐标:让定位管线用真实鼠标位置(PDF 坐标 + 句内消歧),
@@ -2616,12 +2636,19 @@ async function highlightHit(
       rangeRects: rangeViewportRects(hit.range),
       mouseX,
       mouseY,
+      // 调整 B（2026-12-01 高亮粘滞修复配套）：词边缘间隙但 DOM 已命中
+      // 单词 → 继续定位而非直接 gap 短路（见 word-locator 调整 B 注释）。
+      allowLocateInGap: true,
     });
     if ((innerWin as any).__hteHighlightSeq !== seq) return null; // 过期,丢弃
-    // 词间隙(gap):鼠标在词与词之间的空白处 → 不高亮、不显示弹窗
+    // 词间隙(gap):鼠标在词与词之间的空白处 → 不高亮。
+    // 调整 A（2026-12-01 高亮粘滞修复配套）：不再 clearPopup ——
+    // highlightHit 仅在 DOM 命中单词时被调用，弹窗属于该词（用户正朝它
+    // 移动或在它附近）；真正的离词清弹窗由 mousemove 的 !hit 分支 +
+    // 自动关闭计时器负责。实例门控后词边缘更易落入 gap 分支，保留
+    // clearPopup 会造成弹窗闪退。
     if (result && (result as { gap?: boolean }).gap) {
       clearHighlight(innerWin);
-      clearPopup(innerWin);
       (innerWin as any).__hteLastLocated = null;
       (innerWin as any).__hteLastRange = null; // 自愈:间隙场景不复活高亮
       (innerWin as any).__hteCachedC = null; // C 锁定:间隙场景释放

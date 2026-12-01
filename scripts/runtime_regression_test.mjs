@@ -372,6 +372,200 @@ async function testCloudSurfaceFormContract() {
   assert.ok(shanbay, "Shanbay must receive the original surface form");
 }
 
+// 2026-12-01 高亮粘滞修复:gap 保持只能复用「同一 DOM 单词实例」的结果。
+// Range 用普通对象代替 —— gapKeep 只读取起止容器/偏移属性,不调用 Range API。
+function fakeRange(node, start, end) {
+  return { startContainer: node, startOffset: start, endContainer: node, endOffset: end };
+}
+
+async function testGapKeepInstanceGate() {
+  const { gapKeep } = await loadTsModule("src/locate/word-locator.ts");
+  const bundle = {};
+  const located = {
+    word: "alpha",
+    rects: [[100, 100, 140, 112]],
+    chars: [],
+    bundle,
+  };
+  const node = { nodeType: 3, data: "alpha beta" };
+  const hitA = { word: "alpha", range: fakeRange(node, 0, 5) };
+  const hitB = { word: "beta", range: fakeRange(node, 6, 10) };
+  const win = (applied) => ({
+    __hteLastLocated: located,
+    __hteLastAppliedHit: applied,
+  });
+  // 词 A 下缘外 2px 的间隙:同实例 → 保持(防闪烁)。
+  assert.equal(
+    gapKeep(win(hitA), bundle, 118, 114, hitA),
+    located,
+    "same instance near its own rect must be kept",
+  );
+  // 相邻词 B 落在 A 的保持窗口内 → 不得复用 A 的结果(粘滞根因)。
+  assert.equal(
+    gapKeep(win(hitA), bundle, 118, 114, hitB),
+    null,
+    "a different word instance must never inherit the previous located word",
+  );
+  // 同词文本、不同实例(另一处出现的 "alpha") → 不保持。
+  const otherNode = { nodeType: 3, data: "alpha" };
+  const hitA2 = { word: "alpha", range: fakeRange(otherNode, 0, 5) };
+  assert.equal(gapKeep(win(hitA), bundle, 118, 114, hitA2), null);
+  // 高亮已被清除(applied 为空)但残留 lastLocated → 不保持。
+  assert.equal(gapKeep(win(null), bundle, 118, 114, hitA), null);
+  // 无当前命中信息 → 无法验证归属,不保持。
+  assert.equal(gapKeep(win(hitA), bundle, 118, 114), null);
+}
+
+// 换词同步失效:highlightHit 必须在首个 await locateWord 之前清掉旧高亮与上一词的 C 结果。
+async function testHighlightHitInvalidatesBeforeAwait() {
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const start = source.indexOf("async function highlightHit(");
+  assert.ok(start > 0, "highlightHit must exist");
+  const firstAwait = source.indexOf("await locateWord(", start);
+  assert.ok(firstAwait > start, "highlightHit must await locateWord");
+  const gate = source.indexOf(
+    "if (!isSameWordInstance(w.__hteLastAppliedHit, hit))",
+    start,
+  );
+  assert.ok(
+    gate > start && gate < firstAwait,
+    "instance gate must run synchronously before the first await",
+  );
+  const block = source.slice(gate, firstAwait);
+  for (const statement of [
+    "clearHighlight(innerWin)",
+    "w.__hteLastAppliedHit = null",
+    "w.__hteLastLocated = null",
+    "w.__hteCachedC = null",
+  ]) {
+    assert.ok(
+      block.includes(statement),
+      `sync invalidation must include "${statement}"`,
+    );
+  }
+}
+
+// 调整 A(2026-12-01 高亮粘滞修复):highlightHit 的 gap 分支不得调用
+// clearPopup —— highlightHit 仅在 DOM 命中单词时被调用,弹窗属于该词;
+// 离词清弹窗由 mousemove 的 !hit 分支 + 自动关闭计时器负责。实例门控后
+// 词边缘更易落入 gap 分支,保留 clearPopup 会造成弹窗闪退。
+async function testGapBranchKeepsPopup() {
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const fnStart = source.indexOf("async function highlightHit(");
+  assert.ok(fnStart > 0, "highlightHit must exist");
+  const gapBranch = source.indexOf(
+    "(result as { gap?: boolean }).gap",
+    fnStart,
+  );
+  assert.ok(gapBranch > fnStart, "gap branch must exist in highlightHit");
+  const branchEnd = source.indexOf("return null;", gapBranch);
+  assert.ok(branchEnd > gapBranch, "gap branch must return");
+  const block = source.slice(gapBranch, branchEnd);
+  assert.ok(
+    !block.includes("clearPopup"),
+    "gap branch must NOT clear the popup (popup flash-exit regression)",
+  );
+  assert.ok(
+    block.includes("clearHighlight"),
+    "gap branch must still clear the highlight",
+  );
+}
+
+// 调整 B(2026-12-01 高亮粘滞修复):悬停取词管线(highlightHit)必须传
+// allowLocateInGap: true;locateWord 的 gap 短路必须被该参数守卫;
+// 注释同步(annotationSync)不得传 —— gap 语义保持不变。
+async function testAllowLocateInGapContract() {
+  const hov = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const fnStart = hov.indexOf("async function highlightHit(");
+  const firstAwait = hov.indexOf("await locateWord(", fnStart);
+  assert.ok(
+    fnStart > 0 && firstAwait > fnStart,
+    "highlightHit must await locateWord",
+  );
+  const callEnd = hov.indexOf("});", firstAwait);
+  const callBlock = hov.slice(fnStart, callEnd);
+  assert.ok(
+    callBlock.includes("allowLocateInGap: true"),
+    "highlightHit must pass allowLocateInGap: true to locateWord",
+  );
+
+  const loc = await readFile(
+    path.join(root, "src/locate/word-locator.ts"),
+    "utf8",
+  );
+  const gapIdx = loc.indexOf("isInGap(bundle, px, py)");
+  assert.ok(gapIdx > 0, "isInGap check must exist in locateWord");
+  const guardIdx = loc.indexOf("if (!input.allowLocateInGap) {", gapIdx);
+  assert.ok(
+    guardIdx > gapIdx,
+    "gap short-circuit must be guarded by allowLocateInGap",
+  );
+  const shortCircuit = loc.indexOf("return { gap: true };", gapIdx);
+  assert.ok(
+    shortCircuit > guardIdx,
+    "gap short-circuit return must be inside the guard",
+  );
+
+  const ann = await readFile(
+    path.join(root, "src/modules/annotationSync.ts"),
+    "utf8",
+  );
+  assert.ok(
+    !ann.includes("allowLocateInGap"),
+    "annotationSync must not pass allowLocateInGap (gap semantics unchanged)",
+  );
+}
+
+// 阶段 1(2026-12-01 加词链路解耦):buildAnnotationCtxFromButton 的快照采用
+// 必须校验「快照词 === 弹窗词」;不一致时必须从弹窗锚定的 Range 推导 PDF
+// 坐标(domRectsToPdfRects + findPageIndexFromRange 兜底);annotatedWord
+// 仅在快照可信时透传(否则下游回退弹窗词);两处调用点必须传弹窗词。
+async function testAddWordCtxStaleSnapshotGuard() {
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const fnStart = source.indexOf("function buildAnnotationCtxFromButton(");
+  assert.ok(fnStart > 0, "buildAnnotationCtxFromButton must exist");
+  const fnEnd = source.indexOf("\nfunction ", fnStart + 10);
+  const body = source.slice(fnStart, fnEnd);
+  assert.ok(
+    body.includes("located!.word === word"),
+    "snapshot adoption must compare snapshot word with the popup word",
+  );
+  assert.ok(
+    body.includes("domRectsToPdfRects(range, innerWin)"),
+    "stale/empty snapshot must derive PDF rects from the anchored Range",
+  );
+  assert.ok(
+    body.includes("findPageIndexFromRange(range)"),
+    "page index fallback must use the anchored Range",
+  );
+  assert.ok(
+    body.includes("annotatedWord: snapshotUsable ? located!.word : undefined"),
+    "annotatedWord must only be passed when the snapshot is trustworthy",
+  );
+  // 定义 + 两处调用点,全部包含弹窗词参数。
+  const parts = source.split("buildAnnotationCtxFromButton(");
+  assert.equal(parts.length, 4, "one definition + two call sites");
+  for (const part of parts.slice(1)) {
+    const head = part.slice(0, part.indexOf(")"));
+    assert.ok(
+      /\bword\b/.test(head),
+      "definition and each call site must include the popup word",
+    );
+  }
+}
+
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
@@ -379,6 +573,11 @@ const tests = [
   ["Zotero note queue/cache", testZoteroNoteQueueAndCache],
   ["Cloud surface-form contract", testCloudSurfaceFormContract],
   ["Maimemo queue/cache rollback", testMaimemoQueueAndFailure],
+  ["gapKeep instance gate", testGapKeepInstanceGate],
+  ["Highlight sync invalidation before await", testHighlightHitInvalidatesBeforeAwait],
+  ["gap branch keeps popup", testGapBranchKeepsPopup],
+  ["allowLocateInGap contract", testAllowLocateInGapContract],
+  ["add-word ctx stale snapshot guard", testAddWordCtxStaleSnapshotGuard],
 ];
 for (const [name, test] of tests) {
   await test();

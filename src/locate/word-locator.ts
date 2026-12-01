@@ -49,6 +49,14 @@ export interface LocateWordInput {
   /** 鼠标坐标（iframe viewport 系）。 */
   mouseX?: number;
   mouseY?: number;
+  /**
+   * 调整 B（2026-12-01 高亮粘滞修复配套）：为 true 时，鼠标虽落在 PDF
+   * 字符 rect 间隙（词边缘/行缘）但 DOM 已命中单词 → 不短路返回 gap，
+   * 继续进入定位管线（候选仍限定在命中词文本 + 行归属校验，不会定位到
+   * 别的词），定位失败才算真 gap。仅悬停取词管线（highlightHit）传入；
+   * 注释同步等调用方不传，gap 语义不变。
+   */
+  allowLocateInGap?: boolean;
 }
 
 /** 定位结果：命中词 / 词间隙（词间空白处）/ 失败。 */
@@ -101,17 +109,27 @@ export async function locateWord(
     // 4. 词间隙判定【前置】(v0.4.x P2 核心修复)：鼠标不落在任何字符
     //    rect 内（行间距/词边缘/页边）→ 直接 gap（保持或清除），不再进入
     //    定位管线。
+    let wasGap = false;
     if (px !== undefined && py !== undefined && isInGap(bundle, px, py)) {
-      const kept = gapKeep(innerWin, bundle, px, py);
+      wasGap = true;
+      // 传入当前命中：gapKeep 只在它与高亮所属词是同一实例时才保持（实例门控）。
+      const kept = gapKeep(innerWin, bundle, px, py, { word, range });
       if (kept) return kept;
-      return { gap: true };
+      // 调整 B（2026-12-01 高亮粘滞修复）：实例门控后词边缘更易落入此处，
+      // 直接 gap 短路会让悬停弹窗闪退。悬停取词管线（highlightHit）传
+      // allowLocateInGap：DOM 已命中单词 → 继续定位（候选限定在命中词文本
+      // + 行归属校验），失败才算真 gap。注释同步等调用方不传，短路语义不变。
+      if (!input.allowLocateInGap) {
+        return { gap: true };
+      }
     }
     // 5. 句子过渡锚点 + 句内单词消歧
     const located = locateWordOnPage(bundle, word, range, innerWin, px, py, rangeRects, mouseY);
     if (located) {
       return located;
     }
-    return null;
+    // 调整 B：词边缘继续定位但失败 → 仍按 gap 语义返回（调用方不高亮）。
+    return wasGap ? { gap: true } : null;
   } catch (e) {
     logLocate(`locateWord error: ${String((e as any)?.message || e)}`);
     return null;
@@ -877,15 +895,51 @@ function unionPdfRects(rects: PdfRect[]): PdfRect {
 }
 
 /**
+ * 同一 DOM 单词实例判定（严格）：词文本相同且 Range 起止边界完全一致。
+ *
+ * getWordAtPoint 对同一单词返回的 Range 由文本节点内容确定性推导（跨 span /
+ * 跨行合并只取决于节点文本，与鼠标落点无关），因此同一实例的边界必然相同；
+ * 相邻词（含同词文本的另一次出现）起止必然不同。与 hoverTranslate 的
+ * isSameWordInstance（允许偏移差 ≤ 词长）不同，这里用于「能否复用上一词的
+ * 定位结果」，必须是零容差的实例判定。
+ */
+function isSameDomWordInstance(
+  a: { word: string; range: Range } | null | undefined,
+  b: { word: string; range: Range } | null | undefined,
+): boolean {
+  try {
+    if (!a || !b || !a.range || !b.range) return false;
+    if (a.word !== b.word) return false;
+    const ra = a.range;
+    const rb = b.range;
+    return (
+      ra.startContainer === rb.startContainer &&
+      ra.startOffset === rb.startOffset &&
+      ra.endContainer === rb.endContainer &&
+      ra.endOffset === rb.endOffset
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * P0-B 保持窗口：gap 但鼠标距上次高亮词很近（≤ max(词宽,行高)×1.2 且
  * 同页）→ 返回上次 located 保持高亮（防闪烁 / 防词边缘误清除）。
  * 阈值同时覆盖水平（词边缘：词宽方向）与垂直（行间距：行高方向）。
+ *
+ * 实例门控（2026-12-01 高亮粘滞修复）：仅当当前命中的 DOM 词实例与「高亮
+ * 当前所对应的词」（__hteLastAppliedHit）完全一致时才允许保持。此前只看
+ * 鼠标与上一词矩形的距离，不校验归属：鼠标落到相邻词 B 的边缘间隙时会把
+ * A 的 LocatedWord 返回给 B，随后被 highlightHit 以「B 的 range + A 的
+ * located」写入 __hteCachedC 并被 reuseApplied 锁定 → 高亮持续停在 A。
  */
 export function gapKeep(
   innerWin: Window,
   bundle: PageBundle,
   px: number,
   py: number,
+  hit?: { word: string; range: Range },
 ): LocatedWord | null {
   try {
     const last = (innerWin as any).__hteLastLocated as
@@ -894,6 +948,14 @@ export function gapKeep(
       | undefined;
     if (!last?.rects?.length) return null;
     if (last.bundle !== bundle) return null;
+    // 无当前命中信息时无法验证归属 → 不保持。
+    if (!hit) return null;
+    const applied = (innerWin as any).__hteLastAppliedHit as
+      | { word: string; range: Range }
+      | null
+      | undefined;
+    // 高亮已被清除（applied 为空）或已切换到其他词实例 → 不得复用上一词结果。
+    if (!isSameDomWordInstance(applied, hit)) return null;
     const lastRect = unionPdfRects(last.rects);
     const dist = rectsDist([px, py, px, py], lastRect);
     const w = Math.max(1, lastRect[2] - lastRect[0]);
