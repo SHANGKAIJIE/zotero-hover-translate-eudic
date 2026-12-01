@@ -17,7 +17,7 @@ import { getPref } from "../utils/prefs";
 import { recordAnnotationID } from "./hideNoteIcon";
 
 /** PDF user-space rect: [x1, y1, x2, y2] (origin at bottom-left). */
-type PdfRect = [number, number, number, number];
+export type PdfRect = [number, number, number, number];
 
 export interface AnnotationContext {
   /** Zotero attachment itemID (the PDF). */
@@ -575,8 +575,11 @@ function searchIframesForPdfViewer(rootWin: any, depth = 0): Window | null {
  * fallbackViewportRectForPdfRect, but in reverse: viewport→PDF). This avoids
  * calling viewport.convertToPdfPoint which can throw in some PDF.js versions
  * and doesn't account for CSS transforms on the .page element.
+ *
+ * 2026-12-01 导出：加词链路（buildAnnotationCtxFromButton）在快照陈旧/缺失时
+ * 用它从弹窗锚定的 Range 直接推导 PDF 坐标，不再依赖 __hteLastLocated。
  */
-function domRectsToPdfRects(
+export function domRectsToPdfRects(
   range: Range,
   viewerWin: Window,
 ): { rects: PdfRect[]; pageIndex: number } | null {

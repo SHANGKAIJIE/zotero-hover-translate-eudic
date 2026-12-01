@@ -52,6 +52,7 @@ import {
 } from "./pronunciation";
 import {
   locateWord,
+  findPageIndexFromRange,
   pdfRectsToViewport,
   wordAnchorFromLocated,
   isInGap,
@@ -60,6 +61,9 @@ import {
 } from "../locate/word-locator";
 import { getPdfViewerApp } from "../locate/pdf-access";
 import { clearPageBundleCache } from "../locate/page-bundle";
+// 阶段 1（2026-12-01）：加词链路快照陈旧时用它从弹窗锚定的 Range 推导 PDF
+// 坐标。annotationSync 无反向依赖（仅依赖 utils/hideNoteIcon），无循环导入。
+import { domRectsToPdfRects } from "./annotationSync";
 import { finishPopupRequest } from "./popupRequestState";
 
 const HIGHLIGHT_OVERLAY_ID = `${config.addonRef}-highlight-overlay`;
@@ -3424,7 +3428,7 @@ async function autoAddWordWithButton(
   btn.setAttribute("disabled", "true");
   try {
     const annotationCtx = win
-      ? buildAnnotationCtxFromButton(win, btn, reader, range)
+      ? buildAnnotationCtxFromButton(win, btn, reader, range, word)
       : undefined;
     const ok = await addWordToEudic(
       word,
@@ -4365,12 +4369,22 @@ function applyBtnFeedback(btn: HTMLButtonElement): void {
  * When the snapshot provides PDF rects, mouse coordinates are deliberately
  * omitted so `syncWordAnnotation` uses those rects directly instead of
  * re-locating from the (now off-word) pointer position.
+ *
+ * 阶段 1（2026-12-01，高亮粘滞修复前置）：快照词与弹窗词**一致**时才采用
+ * ——冷缓存/时序竞态下快照可能来自别的词，直接采信会让注释、跳转链接与
+ * 记忆 ctx 落在别的词上。不一致或无快照时，改用弹窗锚定的 Range 直接推导
+ * PDF 坐标（domRectsToPdfRects 的 viewBox 比例映射与高亮渲染同基准），
+ * 页码兜底 findPageIndexFromRange——加词链路不再依赖 __hteLastLocated。
+ * SDT DOM 无 .page 结构 → 推导失败 → 保留旧鼠标兜底路径（annotationSync
+ * 内 sdtRangeToSourcePosition 优先）。
  */
 function buildAnnotationCtxFromButton(
   innerWin: Window,
   btn: HTMLElement,
   reader?: _ZoteroTypes.ReaderInstance,
   range?: Range,
+  /** 弹窗当前展示的词：快照词与它不一致时视为陈旧快照，不采用。 */
+  word?: string,
 ):
   | {
       attachmentID: number;
@@ -4400,19 +4414,39 @@ function buildAnnotationCtxFromButton(
     | null
     | undefined;
   const hasRects = !!(located?.rects && located.rects.length);
+  // 快照可用 = 有矩形 且 快照词与弹窗词一致。复合词分段后 rects 是鼠标
+  // 所在段的精确矩形、annotatedWord 是实际命中词形——仅在快照可信时透传。
+  const snapshotUsable = hasRects && !!word && located!.word === word;
   const lastPos = (innerWin as any)?.__hoverLastPos as
     { x?: number; y?: number } | undefined;
+  let pdfRects = snapshotUsable ? located!.rects : undefined;
+  let pageIndex = snapshotUsable ? located!.bundle?.pageIndex : undefined;
+  if (!pdfRects && range) {
+    // 阶段 1 兜底：从弹窗锚定的 Range 推导 PDF 坐标。innerWin 即词 Range
+    // 所在的 PDF.js viewer 窗口（弹窗与 textLayer 同文档）。
+    const conv = domRectsToPdfRects(range, innerWin);
+    if (conv) {
+      pdfRects = conv.rects;
+      pageIndex = conv.pageIndex;
+    } else {
+      const idx = findPageIndexFromRange(range);
+      if (idx >= 0) pageIndex = idx;
+    }
+  }
   return {
     attachmentID: (reader as any).itemID as number,
     reader,
     range,
-    // 快照已有精确 PDF 坐标 → 不传鼠标坐标，避免用「已离开单词」的指针
-    // 位置重新 locateWord 标错词；无快照（SDT 等）保留旧鼠标兜底路径。
-    mouseX: hasRects ? undefined : lastPos?.x,
-    mouseY: hasRects ? undefined : lastPos?.y,
-    pdfRects: located?.rects,
-    pageIndex: located?.bundle?.pageIndex,
-    annotatedWord: located?.word,
+    // 已有 PDF 坐标（快照匹配或 Range 推导成功）→ 不传鼠标坐标，避免用
+    // 「已离开单词」的指针位置重新 locateWord 标错词（gapKeep 可能保留上
+    // 一个词）；无坐标（SDT 等）保留旧鼠标兜底路径。
+    mouseX: pdfRects ? undefined : lastPos?.x,
+    mouseY: pdfRects ? undefined : lastPos?.y,
+    pdfRects,
+    pageIndex,
+    // 快照匹配时透传实际命中词形（复合词分段后 = 鼠标所在段，v0.4.1）；
+    // 快照不可信时传 undefined → 下游回退到弹窗词本身。
+    annotatedWord: snapshotUsable ? located!.word : undefined,
   };
 }
 
@@ -4513,6 +4547,7 @@ function maybeAddWordButton(
       btn,
       reader,
       range,
+      word,
     );
     try {
       (globalThis as any).Zotero?.debug?.(

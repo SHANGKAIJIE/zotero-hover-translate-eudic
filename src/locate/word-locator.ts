@@ -649,8 +649,11 @@ function lcsLen(a: string[], b: string[]): number {
 /**
  * 从 A 通道 range 推导鼠标实际所在页（0-based）。
  * range.startContainer 位于鼠标命中的 textLayer 节点，向上找 .page。
+ *
+ * 2026-12-01 导出：加词链路（buildAnnotationCtxFromButton）在快照陈旧时
+ * 用它从弹窗锚定的 Range 推导页码，不再依赖 __hteLastLocated。
  */
-function findPageIndexFromRange(range: Range): number {
+export function findPageIndexFromRange(range: Range): number {
   try {
     let el: HTMLElement | null =
       (range.startContainer?.parentElement as HTMLElement | null) ?? null;
