@@ -3442,7 +3442,7 @@ async function autoAddWordWithButton(
   btn.setAttribute("disabled", "true");
   try {
     const annotationCtx = win
-      ? buildAnnotationCtxFromButton(win, btn, reader, range, word)
+      ? await buildAnnotationCtxFromButton(win, btn, reader, range, word)
       : undefined;
     const ok = await addWordToEudic(
       word,
@@ -4386,19 +4386,19 @@ function applyBtnFeedback(btn: HTMLButtonElement): void {
  *
  * 阶段 1（2026-12-01，高亮粘滞修复前置）：快照词与弹窗词**一致**时才采用
  * ——冷缓存/时序竞态下快照可能来自别的词，直接采信会让注释、跳转链接与
- * 记忆 ctx 落在别的词上。不一致或无快照时不采信旧矩形，只保留锚定 Range、
- * 页码与鼠标坐标，交给 annotationSync 按 v0.3.7 的正确顺序先重新执行
- * locateWord 获取 C 通道字符矩形，失败后才做 DOM Range 兜底换算。
- * 这样既避免标错词，也不让 DOM 比例换算抢先覆盖精确字符几何。
+ * 记忆 ctx 落在别的词上。不一致或无快照时不采信旧矩形，而是在生成原文
+ * 链接之前用锚定 Range 重新执行 locateWord。这样 src 的 position 与后续
+ * 注释共享同一次 C 通道字符矩形；只有定位失败时才让 annotationSync 走
+ * v0.3.7 的 DOM 最后兜底，避免链接只剩页码或两条链路坐标不一致。
  */
-function buildAnnotationCtxFromButton(
+async function buildAnnotationCtxFromButton(
   innerWin: Window,
   btn: HTMLElement,
   reader?: _ZoteroTypes.ReaderInstance,
   range?: Range,
   /** 弹窗当前展示的词：快照词与它不一致时视为陈旧快照，不采用。 */
   word?: string,
-):
+): Promise<
   | {
       attachmentID: number;
       reader?: any;
@@ -4415,7 +4415,8 @@ function buildAnnotationCtxFromButton(
       mouseY?: number;
       annotatedWord?: string;
     }
-  | undefined {
+  | undefined
+> {
   if (!reader) return undefined;
   const popup = btn.closest?.(`#${POPUP_ID}`) as HTMLElement | null;
   const located = (popup as any)?.__hteLocated as
@@ -4432,28 +4433,53 @@ function buildAnnotationCtxFromButton(
   const snapshotUsable = hasRects && !!word && located!.word === word;
   const lastPos = (innerWin as any)?.__hoverLastPos as
     { x?: number; y?: number } | undefined;
-  const pdfRects = snapshotUsable ? located!.rects : undefined;
+  let pdfRects = snapshotUsable ? located!.rects : undefined;
   let pageIndex = snapshotUsable ? located!.bundle?.pageIndex : undefined;
-  if (!pdfRects && range && pageIndex == null) {
-    // 陈旧/空快照仅借用 Range 的页码，不提前生成 DOM 注释矩形。
-    // annotationSync 会像 v0.3.7 一样先 locateWord，确保字符几何优先。
-    const idx = findPageIndexFromRange(range);
-    if (idx >= 0) pageIndex = idx;
+  let annotatedWord = snapshotUsable ? located!.word : undefined;
+  if (!pdfRects && range) {
+    if (pageIndex == null) {
+      const idx = findPageIndexFromRange(range);
+      if (idx >= 0) pageIndex = idx;
+    }
+    if (word) {
+      try {
+        // 在 addWordToEudic 生成 src 之前完成定位；返回值同时供原文链接
+        // 和注释使用，避免注释正确而面板跳转缺 position.rects。
+        const fresh = await locateWord({
+          reader,
+          innerWin,
+          word,
+          range,
+          mouseX: lastPos?.x,
+          mouseY: lastPos?.y,
+        });
+        if (
+          fresh &&
+          !isLocateCancelled(fresh) &&
+          !(fresh as { gap?: boolean }).gap
+        ) {
+          const loc = fresh as LocatedWord;
+          pdfRects = loc.rects;
+          pageIndex = loc.bundle.pageIndex;
+          annotatedWord = loc.word;
+        }
+      } catch {
+        // 保留 Range/页码/鼠标坐标，annotationSync 仍有原有兜底。
+      }
+    }
   }
   return {
     attachmentID: (reader as any).itemID as number,
     reader,
     range,
-    // 可信快照已有精确 PDF 坐标 → 不传鼠标坐标，避免重新定位。
-    // 快照不可信时保留锚定 Range 与鼠标坐标，由 annotationSync 重新取词；
-    // 不传 allowLocateInGap，gapKeep 不会让旧词矩形混入本次注释。
+    // 可信快照或本次定位已有精确 PDF 坐标 → 不再重复定位。
+    // 坐标仍缺失时保留 Range 与鼠标坐标，供 annotationSync 原有兜底。
     mouseX: pdfRects ? undefined : lastPos?.x,
     mouseY: pdfRects ? undefined : lastPos?.y,
     pdfRects,
     pageIndex,
-    // 快照匹配时透传实际命中词形（复合词分段后 = 鼠标所在段，v0.4.1）；
-    // 快照不可信时传 undefined → 下游回退到弹窗词本身。
-    annotatedWord: snapshotUsable ? located!.word : undefined,
+    // 快照或本次 C 定位的实际命中词形；均失败时回退弹窗词。
+    annotatedWord,
   };
 }
 
@@ -4549,7 +4575,7 @@ function maybeAddWordButton(
 
     const trResult = btn.dataset.trResult || "";
     const phon = btn.dataset.phon || "";
-    const annotationCtx = buildAnnotationCtxFromButton(
+    const annotationCtx = await buildAnnotationCtxFromButton(
       innerWin,
       btn,
       reader,

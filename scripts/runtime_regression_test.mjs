@@ -531,9 +531,9 @@ async function testAllowLocateInGapContract() {
 }
 
 // 加词链路解耦：buildAnnotationCtxFromButton 必须校验「快照词 === 弹窗词」。
-// 不一致时不能采信旧矩形，也不能提前用 DOM Range 生成矩形；应保留 Range
-// 与鼠标坐标，让 annotationSync 按 v0.3.7 顺序先 locateWord 取得字符矩形，
-// 仅在其失败后走 DOM 兜底。annotatedWord 仅在快照可信时透传。
+// 不一致时不能采信旧矩形，也不能提前用 DOM Range 生成矩形；应在 src 生成
+// 之前重新 locateWord，并将同一次 C 通道 rects/pageIndex 同时交给原文链接
+// 与注释。只有定位失败时才由 annotationSync 走 DOM 最后兜底。
 async function testAddWordCtxStaleSnapshotGuard() {
   const source = await readFile(
     path.join(root, "src/modules/hoverTranslate.ts"),
@@ -556,17 +556,23 @@ async function testAddWordCtxStaleSnapshotGuard() {
     "page index fallback must use the anchored Range",
   );
   assert.ok(
-    body.includes("mouseX: pdfRects ? undefined : lastPos?.x") &&
-      body.includes("mouseY: pdfRects ? undefined : lastPos?.y"),
-    "a rejected snapshot must leave Range and mouse coordinates for fresh location",
+    body.includes("await locateWord({") &&
+      body.includes("pdfRects = loc.rects") &&
+      body.includes("pageIndex = loc.bundle.pageIndex"),
+    "a rejected snapshot must be freshly located before the source link is built",
   );
   assert.ok(
-    body.includes("annotatedWord: snapshotUsable ? located!.word : undefined"),
-    "annotatedWord must only be passed when the snapshot is trustworthy",
+    body.includes("annotatedWord,"),
+    "the fresh location and trustworthy snapshot must share annotatedWord handling",
   );
   // 定义 + 两处调用点,全部包含弹窗词参数。
   const parts = source.split("buildAnnotationCtxFromButton(");
   assert.equal(parts.length, 4, "one definition + two call sites");
+  assert.equal(
+    (source.match(/await buildAnnotationCtxFromButton\(/g) || []).length,
+    2,
+    "both add-word paths must wait for the shared source/annotation location",
+  );
   for (const part of parts.slice(1)) {
     const head = part.slice(0, part.indexOf(")"));
     assert.ok(
