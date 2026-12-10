@@ -101,6 +101,50 @@ async function testPdfConcurrency() {
   );
 }
 
+async function testPageBundleLRU() {
+  const calls = [];
+  const { getPageBundle, PAGE_BUNDLE_CACHE_LIMIT } = await loadTsModule(
+    "src/locate/page-bundle.ts",
+    {
+      "./pdf-access": `
+        export async function fetchPageDataCompact(_win, pageIndex) {
+          globalThis.__hteLRUCalls.push(pageIndex);
+          return {
+            viewBox: [0, 0, 100, 100],
+            chars: [{ c: 'a', rect: [0, 0, 10, 10], inlineRect: [0, 0, 10, 10], fontSize: 10, wordBreakAfter: true }],
+          };
+        }
+        export function rawCharToWordChar(raw, i) { return { ...raw, offset: i }; }
+      `,
+    },
+  );
+  globalThis.__hteLRUCalls = calls;
+  const reader = {};
+  const win = {};
+  for (let page = 0; page < PAGE_BUNDLE_CACHE_LIMIT + 3; page++) {
+    assert.equal((await getPageBundle(reader, win, page))?.pageIndex, page);
+  }
+  const latest = PAGE_BUNDLE_CACHE_LIMIT + 2;
+  await getPageBundle(reader, win, latest);
+  assert.equal(
+    calls.filter((page) => page === latest).length,
+    1,
+    "the most recent page must remain cached",
+  );
+  await getPageBundle(reader, win, 0);
+  assert.equal(
+    calls.filter((page) => page === 0).length,
+    2,
+    "the oldest page beyond the bounded window must be fetched again",
+  );
+  assert.equal(
+    calls.length,
+    PAGE_BUNDLE_CACHE_LIMIT + 4,
+    "only the evicted page may trigger an additional fetch",
+  );
+  delete globalThis.__hteLRUCalls;
+}
+
 async function testLocalWordbook() {
   const { addWord, getWords } = await loadTsModule(
     "src/modules/localWordbook.ts",
@@ -923,6 +967,7 @@ async function testSelectionPopupSingleQuery() {
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
+  ["page bundle bounded LRU", testPageBundleLRU],
   ["Local CSV queue/cache/external edit", testLocalWordbook],
   ["Zotero note queue/cache", testZoteroNoteQueueAndCache],
   ["Cloud surface-form contract", testCloudSurfaceFormContract],

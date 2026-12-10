@@ -18,6 +18,7 @@ import type {
   WordSpan,
 } from "./types";
 import { fetchPageDataCompact, rawCharToWordChar } from "./pdf-access";
+import type { RawChar } from "./pdf-access";
 
 /**
  * 每 reader × 每窗口 × 每页缓存（v0.3.5 加固）：
@@ -34,6 +35,42 @@ interface PageBundleCacheEntry {
 }
 
 export const PAGE_BUNDLE_FAILURE_RETRY_MS = 500;
+export const PAGE_BUNDLE_CACHE_LIMIT = 12;
+
+const PAGE_MODEL_WORK_QUANTUM = 256;
+const PAGE_MODEL_DEFAULT_QUANTUM_BUDGET = 4;
+
+function drainGenerator<T>(steps: Generator<void, T, void>): T {
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+}
+
+interface PageModelAsyncOptions {
+  /** Number of 256-operation quanta between event-loop yields. */
+  quantumBudget?: number;
+  yieldControl?: () => Promise<void>;
+}
+
+async function drainGeneratorAsync<T>(
+  steps: Generator<void, T, void>,
+  options: PageModelAsyncOptions = {},
+): Promise<T> {
+  const quantumBudget = Math.max(
+    1,
+    Math.floor(options.quantumBudget || PAGE_MODEL_DEFAULT_QUANTUM_BUDGET),
+  );
+  const yieldControl =
+    options.yieldControl ??
+    (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+  let quanta = 0;
+  while (true) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    quanta++;
+    if (quanta % quantumBudget === 0) await yieldControl();
+  }
+}
 
 const pageBundleCache = new WeakMap<
   object,
@@ -63,7 +100,17 @@ interface SpatialIndex<T> {
 }
 
 const SPATIAL_CELL = 64;
-function buildSpatialIndex<T>(values: T[], getRect: (value: T) => PdfRect | null): SpatialIndex<T> {
+function buildSpatialIndex<T>(
+  values: T[],
+  getRect: (value: T) => PdfRect | null,
+): SpatialIndex<T> {
+  return drainGenerator(buildSpatialIndexGenerator(values, getRect));
+}
+
+function* buildSpatialIndexGenerator<T>(
+  values: T[],
+  getRect: (value: T) => PdfRect | null,
+): Generator<void, SpatialIndex<T>, void> {
   const index: SpatialIndex<T> = {
     cellSize: SPATIAL_CELL,
     cells: new Map(),
@@ -100,6 +147,7 @@ function buildSpatialIndex<T>(values: T[], getRect: (value: T) => PdfRect | null
         else index.cells.set(key, [entry]);
       }
     }
+    if (order > 0 && order % PAGE_MODEL_WORK_QUANTUM === 0) yield;
   }
   return index;
 }
@@ -150,17 +198,19 @@ function nearestSpatial<T>(
 const anchorSpatialCache = new WeakMap<PageBundle, SpatialIndex<number>>();
 const charSpatialCache = new WeakMap<PageBundle, SpatialIndex<WordChar>>();
 
+function charHitRect(ch: WordChar): PdfRect | null {
+  const r = ch.rect;
+  if (!r) return null;
+  const fontSize = Math.max(1, ch.fontSize || r[3] - r[1]);
+  const tol = Math.max(1, fontSize) * 0.15;
+  return [r[0] - tol, r[1] - tol, r[2] + tol, r[3] + tol];
+}
+
 /** 与旧 isInGap 完全相同的逐字符容差规则，但以空间索引代替全页扫描。 */
 export function hasCharAtPoint(bundle: PageBundle, px: number, py: number): boolean {
   let index = charSpatialCache.get(bundle);
   if (!index) {
-    index = buildSpatialIndex(bundle.chars, (ch) => {
-      const r = ch.rect;
-      if (!r) return null;
-      const fontSize = Math.max(1, ch.fontSize || (r[3] - r[1]));
-      const tol = Math.max(1, fontSize) * 0.15;
-      return [r[0] - tol, r[1] - tol, r[2] + tol, r[3] + tol];
-    });
+    index = buildSpatialIndex(bundle.chars, charHitRect);
     charSpatialCache.set(bundle, index);
   }
   const hit = nearestSpatial(index, { x: px, y: py });
@@ -192,6 +242,9 @@ export function getPageBundle(
     cached &&
     (!cached.settled || cached.retryAfter === 0 || Date.now() < cached.retryAfter)
   ) {
+    // Map insertion order is the per-window LRU order.
+    pageMap.delete(pageIndex);
+    pageMap.set(pageIndex, cached);
     return cached.promise;
   }
 
@@ -199,17 +252,19 @@ export function getPageBundle(
     try {
       const compact = await fetchPageDataCompact(innerWin, pageIndex);
       if (!compact || !compact.chars?.length) return null;
-      const wordChars: WordChar[] = [];
-      compact.chars.forEach((raw, i) => {
-        const ch = rawCharToWordChar(raw, i);
-        if (ch) wordChars.push(ch);
-      });
-      return buildPageBundle(
-        pageIndex,
-        wordChars,
-        compact.viewBox && compact.viewBox.length >= 4
-          ? [compact.viewBox[0], compact.viewBox[1], compact.viewBox[2], compact.viewBox[3]]
-          : null,
+      return drainGeneratorAsync(
+        buildRawPageBundleGenerator(
+          pageIndex,
+          compact.chars,
+          compact.viewBox && compact.viewBox.length >= 4
+            ? [
+                compact.viewBox[0],
+                compact.viewBox[1],
+                compact.viewBox[2],
+                compact.viewBox[3],
+              ]
+            : null,
+        ),
       );
     } catch (e) {
       logBundle(`getPageBundle error: ${String((e as any)?.message || e)}`);
@@ -222,7 +277,9 @@ export function getPageBundle(
     settled: false,
     retryAfter: 0,
   };
+  pageMap.delete(pageIndex);
   pageMap.set(pageIndex, entry);
+  trimPageBundleCache(pageMap);
   void promise.then((bundle) => {
     entry.settled = true;
     if (!bundle && pageMap.get(pageIndex) === entry) {
@@ -233,6 +290,24 @@ export function getPageBundle(
     }
   });
   return promise;
+}
+
+function trimPageBundleCache(
+  pageMap: Map<number, PageBundleCacheEntry>,
+): void {
+  while (pageMap.size > PAGE_BUNDLE_CACHE_LIMIT) {
+    // Prefer evicting settled pages. If every page is in flight, evict the
+    // oldest key without cancelling its shared promise or its existing caller.
+    let key = pageMap.keys().next().value as number | undefined;
+    for (const [candidate, entry] of pageMap) {
+      if (entry.settled) {
+        key = candidate;
+        break;
+      }
+    }
+    if (key === undefined) break;
+    pageMap.delete(key);
+  }
 }
 
 /** 清除某 reader 的页缓存（文档切换/重建/关闭时调用）。 */
@@ -260,11 +335,21 @@ const LIGATURES: Record<string, string> = {
 };
 
 /** 归一化 + 偏移回映（移植自 sentence-translator pdf-locator.normalizeWithMap）。 */
-export function normalizeWithMap(input: string): { text: string; map: number[] } {
+export function normalizeWithMap(input: string): {
+  text: string;
+  map: number[];
+} {
+  return drainGenerator(normalizeWithMapGenerator(input));
+}
+
+function* normalizeWithMapGenerator(
+  input: string,
+): Generator<void, { text: string; map: number[] }, void> {
   const chars: string[] = [];
   const map: number[] = [];
   let pendingSpaceOffset: number | null = null;
   let index = 0;
+  let operations = 0;
 
   const pushSpace = () => {
     if (pendingSpaceOffset == null) return;
@@ -276,6 +361,8 @@ export function normalizeWithMap(input: string): { text: string; map: number[] }
   };
 
   while (index < input.length) {
+    operations++;
+    if (operations % PAGE_MODEL_WORK_QUANTUM === 0) yield;
     const hyphenBreakEnd = hyphenBreakEndAt(input, index);
     if (hyphenBreakEnd > index) {
       index = hyphenBreakEnd;
@@ -372,50 +459,95 @@ export function buildPageBundle(
   rawChars: WordChar[],
   viewBox: PdfRect | null,
 ): PageBundle | null {
+  return drainGenerator(buildPageBundleGenerator(pageIndex, rawChars, viewBox));
+}
+
+export function buildPageBundleAsync(
+  pageIndex: number,
+  rawChars: WordChar[],
+  viewBox: PdfRect | null,
+  options: PageModelAsyncOptions = {},
+): Promise<PageBundle | null> {
+  return drainGeneratorAsync(
+    buildPageBundleGenerator(pageIndex, rawChars, viewBox),
+    options,
+  );
+}
+
+function* buildRawPageBundleGenerator(
+  pageIndex: number,
+  rawChars: RawChar[],
+  viewBox: PdfRect | null,
+): Generator<void, PageBundle | null, void> {
+  const wordChars: WordChar[] = [];
+  for (let i = 0; i < rawChars.length; i++) {
+    const ch = rawCharToWordChar(rawChars[i], i);
+    if (ch) wordChars.push(ch);
+    if (i > 0 && i % PAGE_MODEL_WORK_QUANTUM === 0) yield;
+  }
+  return yield* buildPageBundleGenerator(pageIndex, wordChars, viewBox);
+}
+
+function* buildPageBundleGenerator(
+  pageIndex: number,
+  rawChars: WordChar[],
+  viewBox: PdfRect | null,
+): Generator<void, PageBundle | null, void> {
   if (!rawChars.length) return null;
 
-  // 按 offset 排序（官方已有序，防御性排序）
-  const chars = rawChars
-    .slice()
-    .sort((a, b) => a.offset - b.offset)
-    .filter((ch) => typeof ch.c === "string" && ch.c.length > 0);
+  // 官方字符流通常已有序。分片检测后仅在真正乱序时排序，避免每页
+  // 都付出一次 O(N log N) 的防御性排序；过滤无效字符也在同一构建器内分片。
+  const ordered = rawChars.slice();
+  let needsSort = false;
+  for (let i = 1; i < ordered.length; i++) {
+    if (ordered[i - 1].offset > ordered[i].offset) needsSort = true;
+    if (i > 0 && i % PAGE_MODEL_WORK_QUANTUM === 0) yield;
+  }
+  if (needsSort) ordered.sort((a, b) => a.offset - b.offset);
+  const chars: WordChar[] = [];
+  for (let i = 0; i < ordered.length; i++) {
+    const ch = ordered[i];
+    if (typeof ch.c === "string" && ch.c.length > 0) chars.push(ch);
+    if (i > 0 && i % PAGE_MODEL_WORK_QUANTUM === 0) yield;
+  }
 
   if (!chars.length) return null;
 
   let pageText = "";
   const anchors: CharAnchor[] = [];
-  const charsByOffset = new Map<number, WordChar>();
-  for (const ch of chars) charsByOffset.set(ch.offset, ch);
 
-  chars.forEach((char) => {
-    if (char.ignorable) return;
-    const start = pageText.length;
-    pageText += char.c;
-    const end = start + char.c.length;
-    const rect = char.inlineRect ?? char.rect;
-    anchors.push({
-      charIndex: char.offset,
-      startOffset: start,
-      endOffset: end,
-      x: rect[0],
-      y: rect[1],
-      width: Math.max(0, rect[2] - rect[0]),
-      height: Math.max(0, rect[3] - rect[1]),
-      lineBreakAfter: !!char.lineBreakAfter,
-      paragraphBreakAfter: !!char.paragraphBreakAfter,
-      wordBreakAfter: !!char.wordBreakAfter,
-    });
-    if (char.spaceAfter || char.lineBreakAfter || char.paragraphBreakAfter) {
-      pageText += " ";
+  for (let charIndex = 0; charIndex < chars.length; charIndex++) {
+    const char = chars[charIndex];
+    if (!char.ignorable) {
+      const start = pageText.length;
+      pageText += char.c;
+      const end = start + char.c.length;
+      const rect = char.inlineRect ?? char.rect;
+      anchors.push({
+        charIndex: char.offset,
+        startOffset: start,
+        endOffset: end,
+        x: rect[0],
+        y: rect[1],
+        width: Math.max(0, rect[2] - rect[0]),
+        height: Math.max(0, rect[3] - rect[1]),
+        lineBreakAfter: !!char.lineBreakAfter,
+        paragraphBreakAfter: !!char.paragraphBreakAfter,
+        wordBreakAfter: !!char.wordBreakAfter,
+      });
+      if (char.spaceAfter || char.lineBreakAfter || char.paragraphBreakAfter) {
+        pageText += " ";
+      }
     }
-  });
+    if (charIndex > 0 && charIndex % PAGE_MODEL_WORK_QUANTUM === 0) yield;
+  }
 
   if (!pageText || anchors.length === 0) return null;
 
-  const normalized = normalizeWithMap(pageText);
-  const words = buildWordSpans(anchors, pageText);
+  const normalized = yield* normalizeWithMapGenerator(pageText);
+  const words = yield* buildWordSpansGenerator(anchors, pageText);
 
-  return {
+  const bundle: PageBundle = {
     pageIndex,
     chars,
     viewBox,
@@ -425,10 +557,27 @@ export function buildPageBundle(
     anchors,
     words,
   };
+  // Precompute both hover-critical indexes during cooperative page loading.
+  // WeakMap keys keep their lifetime identical to the bounded PageBundle.
+  anchorSpatialCache.set(
+    bundle,
+    yield* buildSpatialIndexGenerator(
+      bundle.anchors.map((_, i) => i),
+      (i) => fullAnchorRect(bundle.anchors[i]),
+    ),
+  );
+  charSpatialCache.set(
+    bundle,
+    yield* buildSpatialIndexGenerator(bundle.chars, charHitRect),
+  );
+  return bundle;
 }
 
 /** 按官方 wordBreakAfter 切词（getClosestWord 的词表）。 */
-function buildWordSpans(anchors: CharAnchor[], pageText: string): WordSpan[] {
+function* buildWordSpansGenerator(
+  anchors: CharAnchor[],
+  pageText: string,
+): Generator<void, WordSpan[], void> {
   const words: WordSpan[] = [];
   let start = 0;
   const pushWord = (end: number) => {
@@ -447,6 +596,7 @@ function buildWordSpans(anchors: CharAnchor[], pageText: string): WordSpan[] {
   };
   for (let i = 0; i < anchors.length; i++) {
     if (anchors[i].wordBreakAfter) pushWord(i);
+    if (i > 0 && i % PAGE_MODEL_WORK_QUANTUM === 0) yield;
   }
   if (start < anchors.length) pushWord(anchors.length - 1);
   return words;

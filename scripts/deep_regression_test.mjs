@@ -715,6 +715,76 @@ async function testSpatialIndexEquivalence() {
   }
 }
 
+async function testAsyncPageBundleEquivalence() {
+  const {
+    buildPageBundle,
+    buildPageBundleAsync,
+    closestAnchorIndex,
+    hasCharAtPoint,
+  } = await loadTsModule("src/locate/page-bundle.ts");
+  const chars = [];
+  for (let i = 0; i < 600; i++) {
+    const x = (i % 30) * 12;
+    const y = Math.floor(i / 30) * 16;
+    chars.push({
+      c: i % 113 === 0 ? "\ufb01" : "x",
+      offset: i,
+      rect: [x, y, x + 8, y + 10],
+      inlineRect: [x, y, x + 8, y + 10],
+      baseline: y,
+      fontSize: 10,
+      rotation: 0,
+      spaceAfter: i % 5 === 4,
+      lineBreakAfter: i % 30 === 29,
+      wordBreakAfter: i % 6 === 5,
+      paragraphBreakAfter: false,
+      ignorable: i % 101 === 0,
+    });
+  }
+  const sync = buildPageBundle(0, chars, [0, 0, 600, 800]);
+  let yields = 0;
+  const asyncBundle = await buildPageBundleAsync(0, chars, [0, 0, 600, 800], {
+    quantumBudget: 1,
+    yieldControl: async () => {
+      yields++;
+    },
+  });
+  assert.deepEqual(
+    asyncBundle,
+    sync,
+    "cooperative construction must preserve the exact page model",
+  );
+  assert.ok(
+    yields >= 5,
+    "large text, word and spatial-index phases must all yield cooperatively",
+  );
+  const reversed = buildPageBundle(
+    1,
+    chars.slice(0, 300).reverse(),
+    [0, 0, 600, 800],
+  );
+  assert.ok(
+    reversed.chars.every(
+      (ch, i, all) => i === 0 || all[i - 1].offset <= ch.offset,
+    ),
+    "the rare out-of-order input must still be sorted by offset",
+  );
+  for (const point of [
+    { x: 15, y: 20 },
+    { x: 150, y: 90 },
+    { x: 500, y: 500 },
+  ]) {
+    assert.equal(
+      closestAnchorIndex(asyncBundle, point),
+      closestAnchorIndex(sync, point),
+    );
+    assert.equal(
+      hasCharAtPoint(asyncBundle, point.x, point.y),
+      hasCharAtPoint(sync, point.x, point.y),
+    );
+  }
+}
+
 async function testMultiWindowRateLimit() {
   const { createRateLimiter } = await loadTsModule("src/modules/rateLimit.ts");
   let now = 100000;
@@ -957,6 +1027,7 @@ const tests = [
   ["multi-window API rate limiting", testMultiWindowRateLimit],
   ["page bundle shared failure backoff and retry", testPageBundleRetry],
   ["spatial index equivalence", testSpatialIndexEquivalence],
+  ["async page bundle equivalence", testAsyncPageBundleEquivalence],
   ["Zotero note read/write transaction queue", testZoteroNoteReadWriteQueue],
   ["Maimemo read/write transaction queue", testMaimemoReadWriteQueue],
 ];
