@@ -704,6 +704,94 @@ async function testLocateCancellationResumeGate() {
   );
 }
 
+async function testHighlightElementRegistry() {
+  const {
+    trackHighlightElement,
+    clearTrackedHighlightElements,
+    finishHighlightFallbackSweep,
+  } = await loadTsModule("src/modules/highlightElements.ts");
+  const win = {};
+  assert.equal(
+    clearTrackedHighlightElements(win),
+    false,
+    "the first clear must allow a legacy DOM sweep",
+  );
+  finishHighlightFallbackSweep(win);
+  assert.equal(
+    clearTrackedHighlightElements(win),
+    true,
+    "an empty registered window must not require a document query",
+  );
+
+  let removed = 0;
+  const elements = [0, 1].map(() => ({
+    remove() {
+      removed += 1;
+    },
+  }));
+  for (const element of elements) trackHighlightElement(win, element);
+  assert.equal(clearTrackedHighlightElements(win), true);
+  assert.equal(removed, 2, "all tracked elements must be removed directly");
+  assert.equal(clearTrackedHighlightElements(win), true);
+  assert.equal(removed, 2, "the registry must release cleared references");
+
+  const otherWindow = {};
+  assert.equal(
+    clearTrackedHighlightElements(otherWindow),
+    false,
+    "one window's fallback state must not leak into another reader",
+  );
+
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const clearStart = source.indexOf("function clearHighlight(");
+  const clearEnd = source.indexOf("highlight self-heal", clearStart);
+  const clearBody = source.slice(clearStart, clearEnd);
+  assert.ok(
+    clearBody.indexOf("clearTrackedHighlightElements(innerWin)") <
+      clearBody.indexOf("querySelectorAll"),
+    "the direct-reference path must run before the document fallback",
+  );
+  assert.ok(clearBody.includes("finishHighlightFallbackSweep(innerWin)"));
+  const classMounts = source.match(/el\.className = HIGHLIGHT_CLASS;/g) ?? [];
+  const trackedMounts =
+    source.match(/trackHighlightElement\(innerWin, el\);/g) ?? [];
+  assert.equal(
+    trackedMounts.length,
+    classMounts.length,
+    "every class-based highlight mount must be tracked",
+  );
+  assert.ok(source.includes("trackHighlightElement(innerWin, overlay)"));
+}
+
+async function testSelectionPopupSingleQuery() {
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  assert.equal(
+    source.includes("isTranslatePopupVisible"),
+    false,
+    "Translate uses the same visible selection popup and needs no second query",
+  );
+  const calls = source.match(/isSelectionPopupActive\(/g) ?? [];
+  assert.equal(
+    calls.length,
+    3,
+    "one definition plus one mousemove check and one click check",
+  );
+  const moveStart = source.indexOf("function onReaderMouseMove(");
+  const moveEnd = source.indexOf("function findSelectionPopupEl", moveStart);
+  const moveBody = source.slice(moveStart, moveEnd);
+  assert.equal(
+    (moveBody.match(/isSelectionPopupActive\(/g) ?? []).length,
+    1,
+    "mousemove must query selection popup visibility once",
+  );
+}
+
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
@@ -720,6 +808,8 @@ const tests = [
   ["allowLocateInGap contract", testAllowLocateInGapContract],
   ["highlight session tickets", testHighlightSessionTickets],
   ["locate cancellation resume gate", testLocateCancellationResumeGate],
+  ["highlight element registry", testHighlightElementRegistry],
+  ["selection popup single query", testSelectionPopupSingleQuery],
   ["add-word ctx stale snapshot guard", testAddWordCtxStaleSnapshotGuard],
 ];
 for (const [name, test] of tests) {

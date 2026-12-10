@@ -64,6 +64,11 @@ import {
   beginHighlightSession,
   invalidateHighlightSession,
 } from "./highlightSession";
+import {
+  clearTrackedHighlightElements,
+  finishHighlightFallbackSweep,
+  trackHighlightElement,
+} from "./highlightElements";
 import { getPdfViewerApp } from "../locate/pdf-access";
 import { clearPageBundleCache } from "../locate/page-bundle";
 // 阶段 1（2026-12-01）：加词链路快照陈旧时用它从弹窗锚定的 Range 推导 PDF
@@ -672,12 +677,8 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       // while visible (let its buttons handle the click); annotated text
       // without a popup remains click-to-translate as usual.
       if (getPref("disableOnSelection")) {
-        if (
-          isSelectionPopupActive(activeWinRef.win) ||
-          isTranslatePopupVisible(activeWinRef.win)
-        ) {
-          return;
-        }
+        // Translate 也复用 .selection-popup；一次可见性查询同时覆盖两者。
+        if (isSelectionPopupActive(activeWinRef.win)) return;
       }
       const win = (ev.view as Window) || activeWinRef.win;
       activeWinRef.win = win;
@@ -1613,8 +1614,7 @@ function onReaderMouseMove(
     // hover translate popup (avoid popup overlap). The toolbar check covers
     // the gap before Translate sets translate-task-id.
     const selectionPopupVisible =
-      getPref("disableOnSelection") &&
-      (isSelectionPopupActive(innerWin) || isTranslatePopupVisible(innerWin));
+      getPref("disableOnSelection") && isSelectionPopupActive(innerWin);
 
     let inPopupZone = false;
     try {
@@ -1891,34 +1891,12 @@ function findSelectionPopupEl(win: Window): HTMLElement | null {
  * 点击其他位置才消失；而注释常驻选区（悬停时）不会唤出该工具栏。
  * 用它覆盖「划词完成但 Translate 翻译尚未返回」的空白期——此时
  * translate-task-id 属性尚未设置，仅靠 Translate 弹窗检测会漏掉。
+ * Translate 完成后的弹窗也复用同一容器，因此这一次查询同样覆盖它。
  */
 function isSelectionPopupActive(win: Window): boolean {
   try {
     const popup = findSelectionPopupEl(win);
     if (!popup || popup.hidden) return false;
-    const doc = popup.ownerDocument;
-    const style = doc?.defaultView?.getComputedStyle(popup);
-    if (!style) return false;
-    if (style.display === "none" || style.visibility === "hidden") return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Translate for Zotero（划词翻译）弹窗是否可见。
- *
- * 该插件复用 Zotero reader 的 .selection-popup 容器，翻译完成后在容器上设置
- * translate-task-id 属性（zotero-pdf-translate 源码 src/modules/popup.ts）。
- * 有划词翻译弹窗时：允许显示本插件的取词高亮，但抑制悬停翻译弹窗，
- * 避免两个弹窗重叠冲突。
- */
-function isTranslatePopupVisible(win: Window): boolean {
-  try {
-    const popup = findSelectionPopupEl(win);
-    if (!popup || popup.hidden) return false;
-    if (!popup.hasAttribute("translate-task-id")) return false;
     const doc = popup.ownerDocument;
     const style = doc?.defaultView?.getComputedStyle(popup);
     if (!style) return false;
@@ -2319,6 +2297,7 @@ function mountLocatedHighlight(innerWin: Window, located: LocatedWord) {
       ].join(";");
       doc.body?.appendChild(el);
     }
+    trackHighlightElement(innerWin, el);
   }
 }
 
@@ -2361,6 +2340,7 @@ function mountRangeHighlight(innerWin: Window, range: Range): boolean {
           `mix-blend-mode:${blend}`,
         ].join(";");
         doc.body?.appendChild(el);
+        trackHighlightElement(innerWin, el);
         mounted = true;
       }
       if (mounted) {
@@ -2388,6 +2368,7 @@ function mountRangeHighlight(innerWin: Window, range: Range): boolean {
         `mix-blend-mode:${blend}`,
       ].join(";");
       pageEl.appendChild(el);
+      trackHighlightElement(innerWin, el);
       mounted = true;
     }
     if (mounted) {
@@ -2458,6 +2439,7 @@ function applyHighlight(
       `mix-blend-mode:${blend}`,
     ].join(";");
     doc.body?.appendChild(overlay);
+    trackHighlightElement(innerWin, overlay);
     (innerWin as any).__hteLastMountDoc = doc;
     observeHighlightPage(innerWin, null); // fixed 兜底：无 pageEl，不观察
     return;
@@ -2484,6 +2466,7 @@ function applyHighlight(
       `mix-blend-mode:${blend}`,
     ].join(";");
     pageEl.appendChild(el);
+    trackHighlightElement(innerWin, el);
   }
   (innerWin as any).__hteLastMountDoc = pageEl.ownerDocument ?? doc;
   // 高亮自愈：观察高亮挂载的 pageEl（A 通道）
@@ -2533,6 +2516,7 @@ function applySdtHighlight(innerWin: Window, range: Range) {
       `mix-blend-mode:${blend}`,
     ].join(";");
     doc.body?.appendChild(el);
+    trackHighlightElement(innerWin, el);
   }
   (innerWin as any).__hteLastMountDoc = doc;
 }
@@ -2828,6 +2812,8 @@ function shouldKeepHighlightInGap(
  */
 function clearHighlight(innerWin: Window) {
   (innerWin as any).__hteLastAppliedHit = null;
+  // 阶段 2：正常清场只遍历本窗口实际挂载的元素；首次调用仍清扫旧版 DOM。
+  if (clearTrackedHighlightElements(innerWin)) return;
   const docs = new Set<Document>();
   try {
     docs.add(innerWin.document);
@@ -2846,6 +2832,7 @@ function clearHighlight(innerWin: Window) {
       /* ignore */
     }
   }
+  finishHighlightFallbackSweep(innerWin);
 }
 
 /* ------------------- highlight self-heal (MutationObserver) ------------------- */
