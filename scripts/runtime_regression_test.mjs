@@ -530,10 +530,10 @@ async function testAllowLocateInGapContract() {
   );
 }
 
-// 阶段 1(2026-12-01 加词链路解耦):buildAnnotationCtxFromButton 的快照采用
-// 必须校验「快照词 === 弹窗词」;不一致时必须从弹窗锚定的 Range 推导 PDF
-// 坐标(domRectsToPdfRects + findPageIndexFromRange 兜底);annotatedWord
-// 仅在快照可信时透传(否则下游回退弹窗词);两处调用点必须传弹窗词。
+// 加词链路解耦：buildAnnotationCtxFromButton 必须校验「快照词 === 弹窗词」。
+// 不一致时不能采信旧矩形，也不能提前用 DOM Range 生成矩形；应保留 Range
+// 与鼠标坐标，让 annotationSync 按 v0.3.7 顺序先 locateWord 取得字符矩形，
+// 仅在其失败后走 DOM 兜底。annotatedWord 仅在快照可信时透传。
 async function testAddWordCtxStaleSnapshotGuard() {
   const source = await readFile(
     path.join(root, "src/modules/hoverTranslate.ts"),
@@ -548,12 +548,17 @@ async function testAddWordCtxStaleSnapshotGuard() {
     "snapshot adoption must compare snapshot word with the popup word",
   );
   assert.ok(
-    body.includes("domRectsToPdfRects(range, innerWin)"),
-    "stale/empty snapshot must derive PDF rects from the anchored Range",
+    !body.includes("domRectsToPdfRects"),
+    "stale/empty snapshot must not bypass the C channel with early DOM conversion",
   );
   assert.ok(
     body.includes("findPageIndexFromRange(range)"),
     "page index fallback must use the anchored Range",
+  );
+  assert.ok(
+    body.includes("mouseX: pdfRects ? undefined : lastPos?.x") &&
+      body.includes("mouseY: pdfRects ? undefined : lastPos?.y"),
+    "a rejected snapshot must leave Range and mouse coordinates for fresh location",
   );
   assert.ok(
     body.includes("annotatedWord: snapshotUsable ? located!.word : undefined"),
@@ -568,6 +573,118 @@ async function testAddWordCtxStaleSnapshotGuard() {
       /\bword\b/.test(head),
       "definition and each call site must include the popup word",
     );
+  }
+  const annotationSource = await readFile(
+    path.join(root, "src/modules/annotationSync.ts"),
+    "utf8",
+  );
+  const locateIndex = annotationSource.indexOf("await locateWord({");
+  const domFallbackIndex = annotationSource.indexOf(
+    "domRectsToPdfRects(ctx.range, viewerWin)",
+  );
+  assert.ok(
+    locateIndex > 0 && domFallbackIndex > locateIndex,
+    "annotationSync must preserve v0.3.7 C-channel-before-DOM geometry priority",
+  );
+}
+
+async function testAnnotationCChannelRectsForBothMarkTypes() {
+  const locateInputs = [];
+  const saved = [];
+  const prefs = {
+    enableAnnotationSync: true,
+    annotationMarkType: "highlight",
+  };
+  const { syncWordAnnotation } = await loadTsModule(
+    "src/modules/annotationSync.ts",
+    {
+      "../utils/prefs":
+        "export function getPref(key) { return globalThis.__hteAnnotationPrefs[key]; }",
+      "./hideNoteIcon": "export function recordAnnotationID() {}",
+      "../utils/window":
+        "export function sdtRangeToSourcePosition() { return null; }",
+      "../locate/word-locator": `
+        export async function locateWord(input) {
+          globalThis.__hteAnnotationLocateInputs.push(input);
+          return {
+            word: input.word,
+            rects: [[11, 22, 33, 44]],
+            bundle: { pageIndex: 2 },
+          };
+        }
+      `,
+    },
+  );
+  const previousZotero = globalThis.Zotero;
+  globalThis.__hteAnnotationPrefs = prefs;
+  globalThis.__hteAnnotationLocateInputs = locateInputs;
+  globalThis.Zotero = {
+    debug() {},
+    Annotations: {
+      async saveFromJSON(_attachment, json) {
+        saved.push(structuredClone(json));
+        return { id: saved.length, key: json.key };
+      },
+    },
+    DataObjectUtilities: {
+      generateKey: () => `KEY${saved.length}`,
+    },
+    Items: {
+      async getAsync(id) {
+        return {
+          id,
+          libraryID: 1,
+          isAttachment: () => true,
+          isPDFAttachment: () => true,
+        };
+      },
+    },
+  };
+  const viewerWin = { PDFViewerApplication: { pdfViewer: { _pages: [] } } };
+  const reader = {
+    _internalReader: { _primaryView: { _iframeWindow: viewerWin } },
+  };
+  const ctx = {
+    attachmentID: 7,
+    word: "alpha",
+    translation: "",
+    reader,
+    range: {},
+    mouseX: 100,
+    mouseY: 200,
+  };
+  try {
+    assert.equal(await syncWordAnnotation(ctx), true);
+    prefs.annotationMarkType = "underline";
+    assert.equal(await syncWordAnnotation(ctx), true);
+    assert.equal(
+      locateInputs.length,
+      2,
+      "both styles must use fresh C location",
+    );
+    assert.ok(
+      locateInputs.every(
+        (input) => input.mouseX === 100 && input.mouseY === 200,
+      ),
+      "the anchored location coordinates must reach the C channel",
+    );
+    assert.deepEqual(
+      saved.map((json) => json.type),
+      ["highlight", "underline"],
+    );
+    assert.deepEqual(
+      saved.map((json) => json.position),
+      [
+        { pageIndex: 2, rects: [[11, 22, 33, 44]] },
+        { pageIndex: 2, rects: [[11, 22, 33, 44]] },
+      ],
+      "highlight and underline must persist the exact v0.3.7 C-channel rects",
+    );
+  } finally {
+    if (previousZotero === undefined) delete globalThis.Zotero;
+    else globalThis.Zotero = previousZotero;
+    delete globalThis.__hteAnnotationPrefs;
+    delete globalThis.__hteAnnotationLocateInputs;
   }
 }
 
@@ -792,49 +909,6 @@ async function testSelectionPopupSingleQuery() {
   );
 }
 
-async function testAnnotationDomRectContentFrame() {
-  const { domRectsToPdfRects } = await loadTsModule(
-    "src/modules/annotationSync.ts",
-  );
-  const textLayer = {
-    parentElement: null,
-    matches: (selector) => selector === ".textLayer",
-    getBoundingClientRect: () => ({
-      left: 109,
-      top: 209,
-      width: 900,
-      height: 1170,
-    }),
-  };
-  const pageEl = {
-    parentElement: null,
-    matches: (selector) => selector === ".page[data-page-number]",
-    getAttribute: (name) => (name === "data-page-number" ? "3" : null),
-    getBoundingClientRect: () => ({
-      left: 100,
-      top: 200,
-      width: 918,
-      height: 1188,
-    }),
-    querySelector: (selector) => (selector === ".textLayer" ? textLayer : null),
-  };
-  textLayer.parentElement = pageEl;
-  const span = { parentElement: textLayer, matches: () => false };
-  const range = {
-    startContainer: { nodeType: 3, parentElement: span },
-    getClientRects: () => [{ left: 259, top: 359, width: 150, height: 30 }],
-  };
-  const pages = [];
-  pages[2] = { viewport: { viewBox: [10, 20, 610, 800] } };
-  const viewerWin = { PDFViewerApplication: { pdfViewer: { _pages: pages } } };
-  const converted = domRectsToPdfRects(range, viewerWin);
-  assert.deepEqual(
-    converted,
-    { pageIndex: 2, rects: [[110, 680, 210, 700]] },
-    "DOM annotation geometry must exclude the PDF page border and honour CropBox origin",
-  );
-}
-
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
@@ -853,8 +927,11 @@ const tests = [
   ["locate cancellation resume gate", testLocateCancellationResumeGate],
   ["highlight element registry", testHighlightElementRegistry],
   ["selection popup single query", testSelectionPopupSingleQuery],
-  ["annotation DOM rect content frame", testAnnotationDomRectContentFrame],
   ["add-word ctx stale snapshot guard", testAddWordCtxStaleSnapshotGuard],
+  [
+    "annotation C-channel rects for both mark types",
+    testAnnotationCChannelRectsForBothMarkTypes,
+  ],
 ];
 for (const [name, test] of tests) {
   await test();

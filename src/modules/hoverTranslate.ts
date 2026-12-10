@@ -71,9 +71,6 @@ import {
 } from "./highlightElements";
 import { getPdfViewerApp } from "../locate/pdf-access";
 import { clearPageBundleCache } from "../locate/page-bundle";
-// 阶段 1（2026-12-01）：加词链路快照陈旧时用它从弹窗锚定的 Range 推导 PDF
-// 坐标。annotationSync 无反向依赖（仅依赖 utils/hideNoteIcon），无循环导入。
-import { domRectsToPdfRects } from "./annotationSync";
 import { finishPopupRequest } from "./popupRequestState";
 
 const HIGHLIGHT_OVERLAY_ID = `${config.addonRef}-highlight-overlay`;
@@ -4389,11 +4386,10 @@ function applyBtnFeedback(btn: HTMLButtonElement): void {
  *
  * 阶段 1（2026-12-01，高亮粘滞修复前置）：快照词与弹窗词**一致**时才采用
  * ——冷缓存/时序竞态下快照可能来自别的词，直接采信会让注释、跳转链接与
- * 记忆 ctx 落在别的词上。不一致或无快照时，改用弹窗锚定的 Range 直接推导
- * PDF 坐标（domRectsToPdfRects 的 viewBox 比例映射与高亮渲染同基准），
- * 页码兜底 findPageIndexFromRange——加词链路不再依赖 __hteLastLocated。
- * SDT DOM 无 .page 结构 → 推导失败 → 保留旧鼠标兜底路径（annotationSync
- * 内 sdtRangeToSourcePosition 优先）。
+ * 记忆 ctx 落在别的词上。不一致或无快照时不采信旧矩形，只保留锚定 Range、
+ * 页码与鼠标坐标，交给 annotationSync 按 v0.3.7 的正确顺序先重新执行
+ * locateWord 获取 C 通道字符矩形，失败后才做 DOM Range 兜底换算。
+ * 这样既避免标错词，也不让 DOM 比例换算抢先覆盖精确字符几何。
  */
 function buildAnnotationCtxFromButton(
   innerWin: Window,
@@ -4436,27 +4432,21 @@ function buildAnnotationCtxFromButton(
   const snapshotUsable = hasRects && !!word && located!.word === word;
   const lastPos = (innerWin as any)?.__hoverLastPos as
     { x?: number; y?: number } | undefined;
-  let pdfRects = snapshotUsable ? located!.rects : undefined;
+  const pdfRects = snapshotUsable ? located!.rects : undefined;
   let pageIndex = snapshotUsable ? located!.bundle?.pageIndex : undefined;
-  if (!pdfRects && range) {
-    // 阶段 1 兜底：从弹窗锚定的 Range 推导 PDF 坐标。innerWin 即词 Range
-    // 所在的 PDF.js viewer 窗口（弹窗与 textLayer 同文档）。
-    const conv = domRectsToPdfRects(range, innerWin);
-    if (conv) {
-      pdfRects = conv.rects;
-      pageIndex = conv.pageIndex;
-    } else {
-      const idx = findPageIndexFromRange(range);
-      if (idx >= 0) pageIndex = idx;
-    }
+  if (!pdfRects && range && pageIndex == null) {
+    // 陈旧/空快照仅借用 Range 的页码，不提前生成 DOM 注释矩形。
+    // annotationSync 会像 v0.3.7 一样先 locateWord，确保字符几何优先。
+    const idx = findPageIndexFromRange(range);
+    if (idx >= 0) pageIndex = idx;
   }
   return {
     attachmentID: (reader as any).itemID as number,
     reader,
     range,
-    // 已有 PDF 坐标（快照匹配或 Range 推导成功）→ 不传鼠标坐标，避免用
-    // 「已离开单词」的指针位置重新 locateWord 标错词（gapKeep 可能保留上
-    // 一个词）；无坐标（SDT 等）保留旧鼠标兜底路径。
+    // 可信快照已有精确 PDF 坐标 → 不传鼠标坐标，避免重新定位。
+    // 快照不可信时保留锚定 Range 与鼠标坐标，由 annotationSync 重新取词；
+    // 不传 allowLocateInGap，gapKeep 不会让旧词矩形混入本次注释。
     mouseX: pdfRects ? undefined : lastPos?.x,
     mouseY: pdfRects ? undefined : lastPos?.y,
     pdfRects,
