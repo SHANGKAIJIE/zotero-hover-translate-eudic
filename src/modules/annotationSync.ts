@@ -598,8 +598,18 @@ export function domRectsToPdfRects(
     const pageIndex = pageNumber - 1;
 
     const pageRect = pageEl.getBoundingClientRect();
+    // `.page` 的 bounding rect 包含 PDF.js 的透明边框/内边距，而 Range 位于
+    // textLayer 内容框内。必须用文字层的实际几何做比例换算，否则高亮和
+    // 下划线会被统一向右下推一个边框宽度，并随页面尺寸产生额外缩放误差。
+    const textLayer = findTextLayerElement(range.startContainer, pageEl);
+    const layerRect = textLayer?.getBoundingClientRect();
+    const contentRect =
+      layerRect && layerRect.width > 0 && layerRect.height > 0
+        ? layerRect
+        : pageRect;
     const domRects = range.getClientRects();
     annLog(`domRectsToPdfRects: pageRect=${dump({l: pageRect.left, t: pageRect.top, w: pageRect.width, h: pageRect.height})}, ` +
+      `contentRect=${dump({l: contentRect.left, t: contentRect.top, w: contentRect.width, h: contentRect.height})}, ` +
       `domRects count=${domRects?.length || 0}`);
     if (!domRects || domRects.length === 0) {
       annLog(`domRectsToPdfRects: range.getClientRects() returned empty`);
@@ -620,18 +630,18 @@ export function domRectsToPdfRects(
     const pdfRects: PdfRect[] = [];
     for (const r of Array.from(domRects)) {
       if (r.width === 0 || r.height === 0) continue;
-      // DOM rect relative to page element (post-CSS-transform viewport coords).
-      const relX1 = r.left - pageRect.left;
-      const relY1 = r.top - pageRect.top;
+      // DOM rect relative to the textLayer content frame (post-CSS-transform coords).
+      const relX1 = r.left - contentRect.left;
+      const relY1 = r.top - contentRect.top;
       const relX2 = relX1 + r.width;
       const relY2 = relY1 + r.height;
       // Convert to PDF user space via ratio (origin bottom-left, y up).
-      // pdfX = vx0 + (relX / pageRect.width) * vbWidth
-      // pdfY = vy1 - (relY / pageRect.height) * vbHeight   (y flipped)
-      const px1 = vx0 + (relX1 / Math.max(1, pageRect.width)) * vbWidth;
-      const px2 = vx0 + (relX2 / Math.max(1, pageRect.width)) * vbWidth;
-      const py1 = vy1 - (relY1 / Math.max(1, pageRect.height)) * vbHeight;
-      const py2 = vy1 - (relY2 / Math.max(1, pageRect.height)) * vbHeight;
+      // pdfX = vx0 + (relX / contentRect.width) * vbWidth
+      // pdfY = vy1 - (relY / contentRect.height) * vbHeight   (y flipped)
+      const px1 = vx0 + (relX1 / Math.max(1, contentRect.width)) * vbWidth;
+      const px2 = vx0 + (relX2 / Math.max(1, contentRect.width)) * vbWidth;
+      const py1 = vy1 - (relY1 / Math.max(1, contentRect.height)) * vbHeight;
+      const py2 = vy1 - (relY2 / Math.max(1, contentRect.height)) * vbHeight;
       pdfRects.push([
         Math.min(px1, px2),
         Math.min(py1, py2),
@@ -832,6 +842,22 @@ function findPageElement(node: Node | null): HTMLElement | null {
     el = el.parentElement as HTMLElement | null;
   }
   return null;
+}
+
+/** Find the text layer that actually contains the Range geometry. */
+function findTextLayerElement(
+  node: Node | null,
+  pageEl: HTMLElement,
+): HTMLElement | null {
+  let el: HTMLElement | null =
+    node?.nodeType === 3
+      ? ((node as Text).parentElement as HTMLElement | null)
+      : (node as HTMLElement | null);
+  while (el && el !== pageEl) {
+    if (el.matches?.(".textLayer")) return el;
+    el = el.parentElement as HTMLElement | null;
+  }
+  return pageEl.querySelector(".textLayer") as HTMLElement | null;
 }
 
 /** Clone a plain object into the chrome window (XPCOM security requirement). */

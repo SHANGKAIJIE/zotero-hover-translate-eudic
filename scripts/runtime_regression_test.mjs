@@ -792,6 +792,49 @@ async function testSelectionPopupSingleQuery() {
   );
 }
 
+async function testAnnotationDomRectContentFrame() {
+  const { domRectsToPdfRects } = await loadTsModule(
+    "src/modules/annotationSync.ts",
+  );
+  const textLayer = {
+    parentElement: null,
+    matches: (selector) => selector === ".textLayer",
+    getBoundingClientRect: () => ({
+      left: 109,
+      top: 209,
+      width: 900,
+      height: 1170,
+    }),
+  };
+  const pageEl = {
+    parentElement: null,
+    matches: (selector) => selector === ".page[data-page-number]",
+    getAttribute: (name) => (name === "data-page-number" ? "3" : null),
+    getBoundingClientRect: () => ({
+      left: 100,
+      top: 200,
+      width: 918,
+      height: 1188,
+    }),
+    querySelector: (selector) => (selector === ".textLayer" ? textLayer : null),
+  };
+  textLayer.parentElement = pageEl;
+  const span = { parentElement: textLayer, matches: () => false };
+  const range = {
+    startContainer: { nodeType: 3, parentElement: span },
+    getClientRects: () => [{ left: 259, top: 359, width: 150, height: 30 }],
+  };
+  const pages = [];
+  pages[2] = { viewport: { viewBox: [10, 20, 610, 800] } };
+  const viewerWin = { PDFViewerApplication: { pdfViewer: { _pages: pages } } };
+  const converted = domRectsToPdfRects(range, viewerWin);
+  assert.deepEqual(
+    converted,
+    { pageIndex: 2, rects: [[110, 680, 210, 700]] },
+    "DOM annotation geometry must exclude the PDF page border and honour CropBox origin",
+  );
+}
+
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
@@ -810,6 +853,7 @@ const tests = [
   ["locate cancellation resume gate", testLocateCancellationResumeGate],
   ["highlight element registry", testHighlightElementRegistry],
   ["selection popup single query", testSelectionPopupSingleQuery],
+  ["annotation DOM rect content frame", testAnnotationDomRectContentFrame],
   ["add-word ctx stale snapshot guard", testAddWordCtxStaleSnapshotGuard],
 ];
 for (const [name, test] of tests) {
