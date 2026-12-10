@@ -530,10 +530,9 @@ async function testAllowLocateInGapContract() {
   );
 }
 
-// 加词链路解耦：buildAnnotationCtxFromButton 必须校验「快照词 === 弹窗词」。
-// 不一致时不能采信旧矩形，也不能提前用 DOM Range 生成矩形；应在 src 生成
-// 之前重新 locateWord，并将同一次 C 通道 rects/pageIndex 同时交给原文链接
-// 与注释。只有定位失败时才由 annotationSync 走 DOM 最后兜底。
+// 加词链路：popup.__hteLocated 随新弹窗锁定，有矩形且弹窗仍展示原词时
+// 必须直接复用（复合词分段词形不同也不能重复定位）。只有缺矩形时才在
+// src 生成前重新 locateWord；原文链接与注释始终共享 rects/pageIndex。
 async function testAddWordCtxStaleSnapshotGuard() {
   const source = await readFile(
     path.join(root, "src/modules/hoverTranslate.ts"),
@@ -544,8 +543,14 @@ async function testAddWordCtxStaleSnapshotGuard() {
   const fnEnd = source.indexOf("\nfunction ", fnStart + 10);
   const body = source.slice(fnStart, fnEnd);
   assert.ok(
-    body.includes("located!.word === word"),
-    "snapshot adoption must compare snapshot word with the popup word",
+    body.includes("popup?.dataset.word === word") &&
+      body.includes("if (snapshotUsable) {") &&
+      !body.includes("located!.word === word"),
+    "a locked popup snapshot must take the fast path without comparing compound segments",
+  );
+  assert.ok(
+    body.indexOf("if (snapshotUsable) {") < body.indexOf("await locateWord({"),
+    "snapshot reuse must return before the fallback locate await",
   );
   assert.ok(
     !body.includes("domRectsToPdfRects"),

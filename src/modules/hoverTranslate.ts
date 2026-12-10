@@ -4384,19 +4384,17 @@ function applyBtnFeedback(btn: HTMLButtonElement): void {
  * omitted so `syncWordAnnotation` uses those rects directly instead of
  * re-locating from the (now off-word) pointer position.
  *
- * 阶段 1（2026-12-01，高亮粘滞修复前置）：快照词与弹窗词**一致**时才采用
- * ——冷缓存/时序竞态下快照可能来自别的词，直接采信会让注释、跳转链接与
- * 记忆 ctx 落在别的词上。不一致或无快照时不采信旧矩形，而是在生成原文
- * 链接之前用锚定 Range 重新执行 locateWord。这样 src 的 position 与后续
- * 注释共享同一次 C 通道字符矩形；只有定位失败时才让 annotationSync 走
- * v0.3.7 的 DOM 最后兜底，避免链接只剩页码或两条链路坐标不一致。
+ * 弹窗每次翻译都会重新创建，located 快照随弹窗锁定。快照有矩形且弹窗
+ * 仍展示原词时直接复用，即使 located.word 是复合词分段也不再重复定位。
+ * 只有快照真正缺矩形时，才在生成原文链接前用锚定 Range 重新 locateWord。
+ * src.position 与注释始终共享同一次字符矩形，兼顾响应速度和精确跳转。
  */
 async function buildAnnotationCtxFromButton(
   innerWin: Window,
   btn: HTMLElement,
   reader?: _ZoteroTypes.ReaderInstance,
   range?: Range,
-  /** 弹窗当前展示的词：快照词与它不一致时视为陈旧快照，不采用。 */
+  /** 弹窗当前展示的词：用于校验快照所属弹窗及缺矩形时重新定位。 */
   word?: string,
 ): Promise<
   | {
@@ -4428,14 +4426,25 @@ async function buildAnnotationCtxFromButton(
     | null
     | undefined;
   const hasRects = !!(located?.rects && located.rects.length);
-  // 快照可用 = 有矩形 且 快照词与弹窗词一致。复合词分段后 rects 是鼠标
-  // 所在段的精确矩形、annotatedWord 是实际命中词形——仅在快照可信时透传。
-  const snapshotUsable = hasRects && !!word && located!.word === word;
+  // 快照归属于当前弹窗即可复用；located.word 与弹窗词不同可能只是
+  // 复合词分段，不能再把它误判为陈旧快照并等待一次重复定位。
+  const snapshotUsable =
+    hasRects && !!word && popup?.dataset.word === word;
+  if (snapshotUsable) {
+    return {
+      attachmentID: (reader as any).itemID as number,
+      reader,
+      range,
+      pdfRects: located!.rects,
+      pageIndex: located!.bundle?.pageIndex,
+      annotatedWord: located!.word,
+    };
+  }
   const lastPos = (innerWin as any)?.__hoverLastPos as
     { x?: number; y?: number } | undefined;
-  let pdfRects = snapshotUsable ? located!.rects : undefined;
-  let pageIndex = snapshotUsable ? located!.bundle?.pageIndex : undefined;
-  let annotatedWord = snapshotUsable ? located!.word : undefined;
+  let pdfRects: [number, number, number, number][] | undefined;
+  let pageIndex: number | undefined;
+  let annotatedWord: string | undefined;
   if (!pdfRects && range) {
     if (pageIndex == null) {
       const idx = findPageIndexFromRange(range);
