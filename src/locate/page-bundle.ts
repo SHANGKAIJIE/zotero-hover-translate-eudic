@@ -27,6 +27,21 @@ import type { RawChar } from "./pdf-access";
  * innerWin 变化 → 自动落到新缓存；配合 hoverTranslate 的 documentinit
  * 事件清理，双保险覆盖窗口不变的场景。
  */
+export async function prewarmPageBundles(
+  indexes: number[],
+  isCurrent: () => boolean,
+  load: (pageIndex: number) => Promise<unknown>,
+): Promise<void> {
+  for (const pageIndex of indexes) {
+    if (!isCurrent()) return;
+    try {
+      await load(pageIndex);
+    } catch {
+      // A transient page failure is governed by getPageBundle's own backoff.
+    }
+  }
+}
+
 interface PageBundleCacheEntry {
   promise: Promise<PageBundle | null>;
   settled: boolean;
@@ -36,6 +51,19 @@ interface PageBundleCacheEntry {
 
 export const PAGE_BUNDLE_FAILURE_RETRY_MS = 500;
 export const PAGE_BUNDLE_CACHE_LIMIT = 12;
+
+/** Current page first, then immediate neighbors for idle prewarming. */
+export function pagePrewarmIndexes(
+  pageIndex: number,
+  pageCount: number,
+): number[] {
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pageCount) {
+    return [];
+  }
+  return [pageIndex, pageIndex - 1, pageIndex + 1].filter(
+    (index) => index >= 0 && index < pageCount,
+  );
+}
 
 const PAGE_MODEL_WORK_QUANTUM = 256;
 const PAGE_MODEL_DEFAULT_QUANTUM_BUDGET = 4;
@@ -174,14 +202,18 @@ function nearestSpatial<T>(
   const size = index.cellSize;
   const cx = Math.floor(point.x / size);
   const cy = Math.floor(point.y / size);
-  const maxRing = Math.max(
-    Math.abs(index.minCellX - cx), Math.abs(index.maxCellX - cx),
-    Math.abs(index.minCellY - cy), Math.abs(index.maxCellY - cy),
-  ) + 1;
+  const maxRing =
+    Math.max(
+      Math.abs(index.minCellX - cx),
+      Math.abs(index.maxCellX - cx),
+      Math.abs(index.minCellY - cy),
+      Math.abs(index.maxCellY - cy),
+    ) + 1;
   for (let ring = 0; ring <= maxRing; ring++) {
     for (let x = cx - ring; x <= cx + ring; x++) {
       for (let y = cy - ring; y <= cy + ring; y++) {
-        if (ring > 0 && Math.max(Math.abs(x - cx), Math.abs(y - cy)) !== ring) continue;
+        if (ring > 0 && Math.max(Math.abs(x - cx), Math.abs(y - cy)) !== ring)
+          continue;
         const bucket = index.cells.get(`${x},${y}`);
         if (bucket) for (const entry of bucket) consider(entry);
       }
@@ -207,7 +239,11 @@ function charHitRect(ch: WordChar): PdfRect | null {
 }
 
 /** 与旧 isInGap 完全相同的逐字符容差规则，但以空间索引代替全页扫描。 */
-export function hasCharAtPoint(bundle: PageBundle, px: number, py: number): boolean {
+export function hasCharAtPoint(
+  bundle: PageBundle,
+  px: number,
+  py: number,
+): boolean {
   let index = charSpatialCache.get(bundle);
   if (!index) {
     index = buildSpatialIndex(bundle.chars, charHitRect);
@@ -216,9 +252,10 @@ export function hasCharAtPoint(bundle: PageBundle, px: number, py: number): bool
   const hit = nearestSpatial(index, { x: px, y: py });
   if (hit?.rect == null) return false;
   const r = hit.rect;
-  const tol = Math.max(1, hit.fontSize || (r[3] - r[1])) * 0.15;
-  return px >= r[0] - tol && px <= r[2] + tol &&
-    py >= r[1] - tol && py <= r[3] + tol;
+  const tol = Math.max(1, hit.fontSize || r[3] - r[1]) * 0.15;
+  return (
+    px >= r[0] - tol && px <= r[2] + tol && py >= r[1] - tol && py <= r[3] + tol
+  );
 }
 
 /** 拉取一页单流数据（官方 getPageData，惰性 + 每 reader 每窗口每页缓存）。 */
@@ -240,7 +277,9 @@ export function getPageBundle(
   const cached = pageMap.get(pageIndex);
   if (
     cached &&
-    (!cached.settled || cached.retryAfter === 0 || Date.now() < cached.retryAfter)
+    (!cached.settled ||
+      cached.retryAfter === 0 ||
+      Date.now() < cached.retryAfter)
   ) {
     // Map insertion order is the per-window LRU order.
     pageMap.delete(pageIndex);
@@ -292,9 +331,7 @@ export function getPageBundle(
   return promise;
 }
 
-function trimPageBundleCache(
-  pageMap: Map<number, PageBundleCacheEntry>,
-): void {
+function trimPageBundleCache(pageMap: Map<number, PageBundleCacheEntry>): void {
   while (pageMap.size > PAGE_BUNDLE_CACHE_LIMIT) {
     // Prefer evicting settled pages. If every page is in flight, evict the
     // oldest key without cancelling its shared promise or its existing caller.
@@ -556,6 +593,13 @@ function* buildPageBundleGenerator(
     normalizedToOriginal: normalized.map,
     anchors,
     words,
+    wordRows: words
+      .map((w) => ({
+        wordIndex: w.wordIndex,
+        cy: (w.rect[1] + w.rect[3]) / 2,
+        height: Math.max(1, w.rect[3] - w.rect[1]),
+      }))
+      .sort((a, b) => a.cy - b.cy || a.wordIndex - b.wordIndex),
   };
   // Precompute both hover-critical indexes during cooperative page loading.
   // WeakMap keys keep their lifetime identical to the bounded PageBundle.
@@ -584,6 +628,7 @@ function* buildWordSpansGenerator(
     const wordAnchors = anchors.slice(start, end + 1);
     if (wordAnchors.length) {
       words.push({
+        wordIndex: words.length,
         startAnchor: start,
         endAnchor: end,
         text: wordAnchors
@@ -606,7 +651,11 @@ function* buildWordSpansGenerator(
  * 官方 getClosestWord 语义复刻（reader.js）：以 wordBreakAfter 切词，
  * 取与 rect（PDF 坐标）距离最近的词。
  */
-export function getClosestWord(bundle: PageBundle, rect: PdfRect, pool?: WordSpan[]): WordSpan | null {
+export function getClosestWord(
+  bundle: PageBundle,
+  rect: PdfRect,
+  pool?: WordSpan[],
+): WordSpan | null {
   let best: WordSpan | null = null;
   let bestDistance = Infinity;
   const words = pool ?? bundle.words;
@@ -621,11 +670,15 @@ export function getClosestWord(bundle: PageBundle, rect: PdfRect, pool?: WordSpa
 }
 
 /** 取 anchorIndex 所在词（wordBreakAfter 边界）。 */
-export function wordContainingAnchor(bundle: PageBundle, anchorIndex: number): WordSpan | null {
+export function wordContainingAnchor(
+  bundle: PageBundle,
+  anchorIndex: number,
+): WordSpan | null {
   const words = bundle.words;
   // words 有序，二分或线性
   for (const word of words) {
-    if (anchorIndex >= word.startAnchor && anchorIndex <= word.endAnchor) return word;
+    if (anchorIndex >= word.startAnchor && anchorIndex <= word.endAnchor)
+      return word;
   }
   return null;
 }
@@ -638,7 +691,9 @@ export function contextAroundWord(
 ): { before: string; after: string } {
   const before: string[] = [];
   const after: string[] = [];
-  const idx = bundle.words.indexOf(word);
+  const indexed = word.wordIndex;
+  const idx =
+    bundle.words[indexed] === word ? indexed : bundle.words.indexOf(word);
   if (idx >= 0) {
     for (let i = 1; i <= n; i++) {
       const prev = bundle.words[idx - i];
@@ -658,7 +713,10 @@ export function contextAroundWord(
 }
 
 /** 按 PDF 坐标取最近 anchor（空间索引，结果与全页线性扫描一致）。 */
-export function closestAnchorIndex(bundle: PageBundle, point: { x: number; y: number }): number | null {
+export function closestAnchorIndex(
+  bundle: PageBundle,
+  point: { x: number; y: number },
+): number | null {
   let index = anchorSpatialCache.get(bundle);
   if (!index) {
     index = buildSpatialIndex(
@@ -672,7 +730,12 @@ export function closestAnchorIndex(bundle: PageBundle, point: { x: number; y: nu
 
 /** anchor 完整 rect（inlineRect 已含行高）。 */
 export function fullAnchorRect(anchor: CharAnchor): PdfRect {
-  return [anchor.x, anchor.y, anchor.x + anchor.width, anchor.y + anchor.height];
+  return [
+    anchor.x,
+    anchor.y,
+    anchor.x + anchor.width,
+    anchor.y + anchor.height,
+  ];
 }
 
 /** 合并 anchor 范围为多块 PDF rect（按行分组 + 行内合并）。 */
@@ -708,14 +771,18 @@ function mergeRectParts(parts: RectPart[]): PdfRect[] {
     );
   for (const part of sorted) {
     const y = rectMidY(part.rect);
-    const row = rows.find((candidate) => Math.abs(candidate.y - y) <= LINE_Y_TOLERANCE);
+    const row = rows.find(
+      (candidate) => Math.abs(candidate.y - y) <= LINE_Y_TOLERANCE,
+    );
     if (row) row.parts.push(part);
     else rows.push({ y, parts: [part] });
   }
 
   const rects: PdfRect[] = [];
   for (const row of rows) {
-    const rowParts = row.parts.slice().sort((a, b) => a.rect[0] - b.rect[0] || a.index - b.index);
+    const rowParts = row.parts
+      .slice()
+      .sort((a, b) => a.rect[0] - b.rect[0] || a.index - b.index);
     let current: PdfRect | null = null;
     for (const part of rowParts) {
       if (current && shouldMergeInline(current, part.rect)) {

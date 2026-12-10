@@ -19,6 +19,7 @@ import type {
   PageBundle,
   PdfRect,
   WordSpan,
+  WordRow,
 } from "./types";
 import {
   contextAroundWord,
@@ -69,11 +70,7 @@ export interface LocateCancelled {
 }
 
 /** 定位结果：命中词 / 词间隙（词间空白处）/ 会话已取消 / 失败。 */
-export type LocateResult =
-  | LocatedWord
-  | null
-  | { gap: true }
-  | LocateCancelled;
+export type LocateResult = LocatedWord | null | { gap: true } | LocateCancelled;
 
 export function isLocateCancelled(
   result: LocateResult,
@@ -123,7 +120,13 @@ export async function locateWord(
     let px: number | undefined;
     let py: number | undefined;
     if (typeof mouseX === "number" && typeof mouseY === "number") {
-      const pt = clientPointToPdfPoint(innerWin, pageIndex, mouseX, mouseY, bundle);
+      const pt = clientPointToPdfPoint(
+        innerWin,
+        pageIndex,
+        mouseX,
+        mouseY,
+        bundle,
+      );
       if (pt) {
         px = pt.x;
         py = pt.y;
@@ -147,7 +150,16 @@ export async function locateWord(
       }
     }
     // 5. 句子过渡锚点 + 句内单词消歧
-    const located = locateWordOnPage(bundle, word, range, innerWin, px, py, rangeRects, mouseY);
+    const located = locateWordOnPage(
+      bundle,
+      word,
+      range,
+      innerWin,
+      px,
+      py,
+      rangeRects,
+      mouseY,
+    );
     if (located) {
       return located;
     }
@@ -277,7 +289,9 @@ export function locateWordOnPage(
         candidates = matched; // 指纹缩窄后仍多 → 坐标裁决
       } else {
         // P1-D v0.4.x：全等指纹无一命中→降级滑动窗口 LCS 部分匹配
-        const aSeq = ctxWords(`${aCtx.prev2} ${aCtx.prev1} ${aCtx.next1} ${aCtx.next2}`);
+        const aSeq = ctxWords(
+          `${aCtx.prev2} ${aCtx.prev1} ${aCtx.next1} ${aCtx.next2}`,
+        );
         if (aSeq.length >= 2) {
           let best: WordSpan | null = null;
           let bestScore = 0;
@@ -349,9 +363,7 @@ export function locateWordOnPage(
     // 上行实例，导致高亮"粘"在旧行（报告 §3.1 根因）。滞回只允许在
     // "鼠标确实靠近某同词实例"时生效，不再允许跨行粘附。
     const prevLocated = (innerWin as any)?.__hteLastLocated as
-      | { word?: string; rects?: PdfRect[] }
-      | null
-      | undefined;
+      { word?: string; rects?: PdfRect[] } | null | undefined;
     const prevWord = prevLocated?.word;
     const prevRect = prevLocated?.rects?.[0];
     if (prevWord && prevRect) {
@@ -383,10 +395,7 @@ export function locateWordOnPage(
           }
           // P3 修复：容差收紧——不再用 max(4, h*0.3, w*0.5)（宽词容差过大
           // 是跨行粘附的直接推手），改为固定小容差 max(4, 行高×0.25)。
-          const tol = Math.max(
-            4,
-            (sameBest.rect[3] - sameBest.rect[1]) * 0.25,
-          );
+          const tol = Math.max(4, (sameBest.rect[3] - sameBest.rect[1]) * 0.25);
           if (mouseD <= minOther + tol) {
             if (rowCheckPass(innerWin, bundle, sameBest, aRow, py)) {
               return toLocated(bundle, sameBest, px);
@@ -424,7 +433,14 @@ export function locateWordOnPage(
     });
     const pool = rowPool.length > 0 ? rowPool : bundle.words;
     const closest = getClosestWord(bundle, [px, py, px, py], pool);
-    if (closest && wordSimilarEnough(normHit, normalizeWord(closest.text), pool !== bundle.words)) {
+    if (
+      closest &&
+      wordSimilarEnough(
+        normHit,
+        normalizeWord(closest.text),
+        pool !== bundle.words,
+      )
+    ) {
       if (px !== undefined || aRow) {
         if (!rowCheckPass(innerWin, bundle, closest, aRow, py)) {
           return null;
@@ -584,10 +600,7 @@ function levenshtein(a: string, b: string): number {
 }
 
 /** 从 A 通道 range 的 DOM 文本提取上下文（前2后2词，小写规范化）。 */
-function wordsAroundRange(
-  innerWin: Window,
-  range: Range,
-): DomContext | null {
+function wordsAroundRange(innerWin: Window, range: Range): DomContext | null {
   try {
     const node = range.startContainer;
     if (!node || node.nodeType !== 3) return null;
@@ -677,12 +690,18 @@ function ctxWords(s: string): string[] {
 
 /** 两词序列的 LCS 长度（经典 DP；用于 P1-D 指纹部分匹配）。 */
 function lcsLen(a: string[], b: string[]): number {
-  const m = a.length, n = b.length;
+  const m = a.length,
+    n = b.length;
   if (!m || !n) return 0;
-  const dp = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  const dp = Array.from({ length: m + 1 }, () =>
+    new Array<number>(n + 1).fill(0),
+  );
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
-      dp[i][j] = a[i - 1] === b[j - 1] ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1]);
+      dp[i][j] =
+        a[i - 1] === b[j - 1]
+          ? dp[i - 1][j - 1] + 1
+          : Math.max(dp[i - 1][j], dp[i][j - 1]);
     }
   }
   return dp[m][n];
@@ -747,8 +766,9 @@ export function clientPointToPdfPoint(
     }
 
     // 兜底：pdf.js viewport 换算
-    const app = (innerWin as any).wrappedJSObject?.PDFViewerApplication
-      ?? (innerWin as any).PDFViewerApplication;
+    const app =
+      (innerWin as any).wrappedJSObject?.PDFViewerApplication ??
+      (innerWin as any).PDFViewerApplication;
     const viewport = app?.pdfViewer?._pages?.[pageIndex]?.viewport;
     if (viewport?.convertToPdfPoint) {
       const [px, py] = viewport.convertToPdfPoint(relX, relY);
@@ -793,8 +813,9 @@ export function pdfRectsToViewport(
   let pageEl: HTMLElement | null = null;
 
   try {
-    const app = (innerWin as any).wrappedJSObject?.PDFViewerApplication
-      ?? (innerWin as any).PDFViewerApplication;
+    const app =
+      (innerWin as any).wrappedJSObject?.PDFViewerApplication ??
+      (innerWin as any).PDFViewerApplication;
     const page = app?.pdfViewer?._pages?.[bundle.pageIndex];
     const viewport = page?.viewport;
     pageEl = page?.div ?? null;
@@ -807,7 +828,10 @@ export function pdfRectsToViewport(
         const width = Math.max(1, Math.abs(x2 - x1));
         const height = Math.max(1, Math.abs(y2 - y1));
         if (
-          isFinite(left) && isFinite(top) && isFinite(width) && isFinite(height)
+          isFinite(left) &&
+          isFinite(top) &&
+          isFinite(width) &&
+          isFinite(height)
         ) {
           out.push({ left, top, width, height });
         }
@@ -820,8 +844,9 @@ export function pdfRectsToViewport(
 
   try {
     if (!pageEl) {
-      const app = (innerWin as any).wrappedJSObject?.PDFViewerApplication
-        ?? (innerWin as any).PDFViewerApplication;
+      const app =
+        (innerWin as any).wrappedJSObject?.PDFViewerApplication ??
+        (innerWin as any).PDFViewerApplication;
       pageEl = app?.pdfViewer?._pages?.[bundle.pageIndex]?.div ?? null;
     }
     const pr = pageEl?.getBoundingClientRect?.();
@@ -877,7 +902,7 @@ export function wordAnchorFromLocated(
   // 跨行多块：按鼠标 Y 选最近块（视口坐标比较）
   let chosen = vp;
   if (vp.length > 1 && typeof mouseY === "number") {
-    let best = null as typeof vp[0] | null;
+    let best = null as (typeof vp)[0] | null;
     let bestDist = Infinity;
     for (const r of vp) {
       const midY = r.top + r.height / 2 + offY;
@@ -898,17 +923,16 @@ export function wordAnchorFromLocated(
 /** 判断命中点是否落在字符间隙（词间空白）。
  *  行锁定：只在命中点所在行（±1.2 字高窗口）内查找字符——邻行字符
  *  不得参与覆盖判定；行内无字符（行间隙/页边）→ 非 gap（保高亮）。 */
-export function isInGap(
-  bundle: PageBundle,
-  px: number,
-  py: number,
-): boolean {
+export function isInGap(bundle: PageBundle, px: number, py: number): boolean {
   return !hasCharAtPoint(bundle, px, py);
 }
 
 /** 多个 PDF rect 的外包矩形（union）。 */
 function unionPdfRects(rects: PdfRect[]): PdfRect {
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  let x0 = Infinity,
+    y0 = Infinity,
+    x1 = -Infinity,
+    y1 = -Infinity;
   for (const r of rects) {
     if (r[0] < x0) x0 = r[0];
     if (r[1] < y0) y0 = r[1];
@@ -975,9 +999,7 @@ export function gapKeep(
     // 无当前命中信息时无法验证归属 → 不保持。
     if (!hit) return null;
     const applied = (innerWin as any).__hteLastAppliedHit as
-      | { word: string; range: Range }
-      | null
-      | undefined;
+      { word: string; range: Range } | null | undefined;
     // 高亮已被清除（applied 为空）或已切换到其他词实例 → 不得复用上一词结果。
     if (!isSameDomWordInstance(applied, hit)) return null;
     const lastRect = unionPdfRects(last.rects);
@@ -1017,9 +1039,17 @@ function aRowAnchor(
   let bestD = Infinity;
   for (const r of aRects) {
     const d = Math.abs(mouseY - (r.top + r.height / 2));
-    if (d < bestD) { bestD = d; best = r; }
+    if (d < bestD) {
+      bestD = d;
+      best = r;
+    }
   }
-  return { top: best.top, left: best.left, width: Math.max(1, best.width), height: Math.max(1, best.height) };
+  return {
+    top: best.top,
+    left: best.left,
+    width: Math.max(1, best.width),
+    height: Math.max(1, best.height),
+  };
 }
 
 /** 候选词 C 通道 rect → 全局视口坐标的 rect（渲染同源转换）。 */
@@ -1030,13 +1060,21 @@ function candidateViewportRect(
 ): { top: number; left: number; width: number; height: number } | null {
   const vp = pdfRectsToViewport(innerWin, bundle, [w.rect]);
   if (!vp.rects.length) return null;
-  let offX = 0, offY = 0;
+  let offX = 0,
+    offY = 0;
   try {
     const pr = vp.pageEl?.getBoundingClientRect?.();
     offX = pr?.left ?? 0;
     offY = pr?.top ?? 0;
-  } catch { /* ignore */ }
-  return { top: vp.rects[0].top + offY, left: vp.rects[0].left + offX, width: Math.max(1, vp.rects[0].width), height: Math.max(1, vp.rects[0].height) };
+  } catch {
+    /* ignore */
+  }
+  return {
+    top: vp.rects[0].top + offY,
+    left: vp.rects[0].left + offX,
+    width: Math.max(1, vp.rects[0].width),
+    height: Math.max(1, vp.rects[0].height),
+  };
 }
 
 /**
@@ -1060,9 +1098,11 @@ function rowCheckPass(
       if (Math.abs(cx - ax) <= span) return true;
       const thr = Math.max(10, Math.max(aRow.height, cv.height) * 1.0);
       const passA = Math.abs(cv.top - aRow.top) <= thr;
-      const passP = typeof py === "number"
-        ? Math.abs(py - (w.rect[1] + w.rect[3]) / 2) <= Math.max(16, (w.rect[3] - w.rect[1]) * 1.8)
-        : null;
+      const passP =
+        typeof py === "number"
+          ? Math.abs(py - (w.rect[1] + w.rect[3]) / 2) <=
+            Math.max(16, (w.rect[3] - w.rect[1]) * 1.8)
+          : null;
       if (passP !== null) return passA || passP;
       return passA;
     }
@@ -1080,7 +1120,12 @@ export function rangeViewportRects(range: Range): ViewportRect[] {
   try {
     const rects = range.getClientRects();
     if (!rects) return [];
-    return Array.from(rects).map((r) => ({ top: r.top, left: r.left, width: r.width, height: r.height }));
+    return Array.from(rects).map((r) => ({
+      top: r.top,
+      left: r.left,
+      width: r.width,
+      height: r.height,
+    }));
   } catch {
     return [];
   }
@@ -1089,27 +1134,80 @@ export function rangeViewportRects(range: Range): ViewportRect[] {
 /**
  * 行锁定 / 行吸附：以 py 确定鼠标所在文本行。
  */
-function snapToTextRow(
+const legacyWordRows = new WeakMap<PageBundle, WordRow[]>();
+
+function wordRowsOf(bundle: PageBundle): WordRow[] {
+  if (bundle.wordRows) return bundle.wordRows;
+  let rows = legacyWordRows.get(bundle);
+  if (!rows) {
+    rows = bundle.words
+      .map((w, wordIndex) => ({
+        wordIndex: w.wordIndex ?? wordIndex,
+        cy: (w.rect[1] + w.rect[3]) / 2,
+        height: Math.max(1, w.rect[3] - w.rect[1]),
+      }))
+      .sort((a, b) => a.cy - b.cy || a.wordIndex - b.wordIndex);
+    legacyWordRows.set(bundle, rows);
+  }
+  return rows;
+}
+
+function lowerBoundWordRow(rows: WordRow[], cy: number): number {
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rows[mid].cy < cy) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 行锁定 / 行吸附：按中心 Y 二分，距离相同时沿用原词序。 */
+export function snapToTextRow(
   bundle: PageBundle,
   py: number,
 ): { cy: number; height: number } | null {
-  let best: { cy: number; height: number } | null = null;
+  const rows = wordRowsOf(bundle);
+  if (!rows.length) return null;
+  const insertion = lowerBoundWordRow(rows, py);
+  let best: WordRow | null = null;
   let bestDist = Infinity;
-  for (const w of bundle.words) {
-    const cy = (w.rect[1] + w.rect[3]) / 2;
-    const h = Math.max(1, w.rect[3] - w.rect[1]);
-    const d = Math.abs(py - cy);
-    if (d < bestDist) { bestDist = d; best = { cy, height: h }; }
+  const consider = (row: WordRow) => {
+    const d = Math.abs(py - row.cy);
+    if (
+      d < bestDist ||
+      (d === bestDist && (!best || row.wordIndex < best.wordIndex))
+    ) {
+      best = row;
+      bestDist = d;
+    }
+  };
+  for (let i = insertion - 1; i >= 0; i--) {
+    const d = Math.abs(py - rows[i].cy);
+    if (d > bestDist) break;
+    consider(rows[i]);
   }
-  return best;
+  for (let i = insertion; i < rows.length; i++) {
+    const d = Math.abs(py - rows[i].cy);
+    if (d > bestDist) break;
+    consider(rows[i]);
+  }
+  return best
+    ? { cy: (best as WordRow).cy, height: (best as WordRow).height }
+    : null;
 }
 
-/** py 附近文本行的行高估算。 */
-function maxRowHeight(bundle: PageBundle, py: number): number {
+/** py 附近文本行的行高估算，仅扫描二分得到的 ±80 区间。 */
+export function maxRowHeight(bundle: PageBundle, py: number): number {
+  const rows = wordRowsOf(bundle);
   const hs: number[] = [];
-  for (const w of bundle.words) {
-    const cy = (w.rect[1] + w.rect[3]) / 2;
-    if (Math.abs(cy - py) <= 80) hs.push(Math.max(1, w.rect[3] - w.rect[1]));
+  for (
+    let i = lowerBoundWordRow(rows, py - 80);
+    i < rows.length && rows[i].cy <= py + 80;
+    i++
+  ) {
+    hs.push(rows[i].height);
   }
   if (!hs.length) return 16;
   hs.sort((x, y) => x - y);

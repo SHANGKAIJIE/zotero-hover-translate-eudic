@@ -47,8 +47,10 @@ export interface PageBundle {
   normalizedToOriginal: number[];
   /** 非 ignorable 字符的渲染 anchor（inlineRect 优先）。 */
   anchors: CharAnchor[];
-  /** 预计算词表（按官方 wordBreakAfter 切词）——getClosestWord O(W) 命中。 */
+  /** 预分词表中的稳定索引，上下文查找无需 indexOf 扫描。 */
   words: WordSpan[];
+  /** 按中心 Y 排序的词行索引，供行吸附/行高范围查询。 */
+  wordRows: WordRow[];
 }
 
 /** 单字符渲染锚点。 */
@@ -70,6 +72,8 @@ export interface CharAnchor {
 
 /** 预分词（wordBreakAfter 驱动的词跨度）。 */
 export interface WordSpan {
+  /** words 数组中的稳定索引。 */
+  wordIndex: number;
   /** anchors 内闭区间 [startAnchor, endAnchor]。 */
   startAnchor: number;
   endAnchor: number;
@@ -77,6 +81,12 @@ export interface WordSpan {
   text: string;
   /** 包围盒（inlineRect union）。 */
   rect: PdfRect;
+}
+
+export interface WordRow {
+  wordIndex: number;
+  cy: number;
+  height: number;
 }
 
 /** 单词定位结果（对外契约，hoverTranslate 渲染/弹窗锚定用）。 */

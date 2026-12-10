@@ -639,8 +639,16 @@ async function testAudioLifecycleAndFailure() {
 }
 
 async function testSpatialIndexEquivalence() {
-  const { buildPageBundle, closestAnchorIndex, hasCharAtPoint, rectsDist } =
-    await loadTsModule("src/locate/page-bundle.ts");
+  const {
+    buildPageBundle,
+    closestAnchorIndex,
+    contextAroundWord,
+    hasCharAtPoint,
+    rectsDist,
+  } = await loadTsModule("src/locate/page-bundle.ts");
+  const { maxRowHeight, snapToTextRow } = await loadTsModule(
+    "src/locate/word-locator.ts",
+  );
   let seed = 0x5eed;
   const random = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -678,8 +686,57 @@ async function testSpatialIndexEquivalence() {
   });
   const bundle = buildPageBundle(0, chars, [0, 0, 600, 800]);
   assert(bundle);
+  assert.ok(bundle.words.every((word, index) => word.wordIndex === index));
+  assert.ok(
+    bundle.wordRows.every(
+      (row, index, rows) =>
+        index === 0 ||
+        rows[index - 1].cy < row.cy ||
+        (rows[index - 1].cy === row.cy &&
+          rows[index - 1].wordIndex <= row.wordIndex),
+    ),
+    "word rows must be ordered by center Y then stable word index",
+  );
+  const contextWord = bundle.words[Math.floor(bundle.words.length / 2)];
+  const originalIndexOf = bundle.words.indexOf;
+  bundle.words.indexOf = () => {
+    throw new Error("wordIndex lookup must not scan the page");
+  };
+  assert.deepEqual(contextAroundWord(bundle, contextWord, 2), {
+    before: `${bundle.words[contextWord.wordIndex - 2].text} ${
+      bundle.words[contextWord.wordIndex - 1].text
+    }`.toLowerCase(),
+    after: `${bundle.words[contextWord.wordIndex + 1].text} ${
+      bundle.words[contextWord.wordIndex + 2].text
+    }`.toLowerCase(),
+  });
+  bundle.words.indexOf = originalIndexOf;
   for (let i = 0; i < 500; i++) {
     const point = { x: random() * 1800 - 150, y: random() * 1800 - 150 };
+    let expectedRow = null;
+    let rowDistance = Infinity;
+    const rowHeights = [];
+    for (const word of bundle.words) {
+      const cy = (word.rect[1] + word.rect[3]) / 2;
+      const height = Math.max(1, word.rect[3] - word.rect[1]);
+      const distance = Math.abs(point.y - cy);
+      if (distance < rowDistance) {
+        rowDistance = distance;
+        expectedRow = { cy, height };
+      }
+      if (distance <= 80) rowHeights.push(height);
+    }
+    rowHeights.sort((a, b) => a - b);
+    assert.deepEqual(
+      snapToTextRow(bundle, point.y),
+      expectedRow,
+      `row snap mismatch at y=${point.y}`,
+    );
+    assert.equal(
+      maxRowHeight(bundle, point.y),
+      rowHeights.length ? rowHeights[Math.floor(rowHeights.length / 2)] : 16,
+      `row height mismatch at y=${point.y}`,
+    );
     let expected = null;
     let best = Infinity;
     bundle.anchors.forEach((a, index) => {

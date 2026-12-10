@@ -103,10 +103,13 @@ async function testPdfConcurrency() {
 
 async function testPageBundleLRU() {
   const calls = [];
-  const { getPageBundle, PAGE_BUNDLE_CACHE_LIMIT } = await loadTsModule(
-    "src/locate/page-bundle.ts",
-    {
-      "./pdf-access": `
+  const {
+    getPageBundle,
+    PAGE_BUNDLE_CACHE_LIMIT,
+    pagePrewarmIndexes,
+    prewarmPageBundles,
+  } = await loadTsModule("src/locate/page-bundle.ts", {
+    "./pdf-access": `
         export async function fetchPageDataCompact(_win, pageIndex) {
           globalThis.__hteLRUCalls.push(pageIndex);
           return {
@@ -116,7 +119,38 @@ async function testPageBundleLRU() {
         }
         export function rawCharToWordChar(raw, i) { return { ...raw, offset: i }; }
       `,
+  });
+  assert.deepEqual(pagePrewarmIndexes(0, 3), [0, 1]);
+  assert.deepEqual(pagePrewarmIndexes(1, 3), [1, 0, 2]);
+  assert.deepEqual(pagePrewarmIndexes(2, 3), [2, 1]);
+  assert.deepEqual(pagePrewarmIndexes(-1, 3), []);
+  const prewarmed = [];
+  await prewarmPageBundles(
+    [1, 0, 2],
+    () => true,
+    async (pageIndex) => {
+      prewarmed.push(pageIndex);
     },
+  );
+  assert.deepEqual(
+    prewarmed,
+    [1, 0, 2],
+    "prewarming is current-first and sequential",
+  );
+  let current = true;
+  const afterCancel = [];
+  await prewarmPageBundles(
+    [4, 5, 6],
+    () => current,
+    async (pageIndex) => {
+      afterCancel.push(pageIndex);
+      current = false;
+    },
+  );
+  assert.deepEqual(
+    afterCancel,
+    [4],
+    "cancellation stops later pages but does not abort the active shared load",
   );
   globalThis.__hteLRUCalls = calls;
   const reader = {};
@@ -407,9 +441,8 @@ async function testMaimemoQueueAndFailure() {
 }
 
 async function testWordBoundaries() {
-  const { wordAtOffset, wordRangeAtOffset } = await loadTsModule(
-    "src/modules/util.ts",
-  );
+  const { wordAtOffset, wordRangeAtOffset, snapWordAtOffset } =
+    await loadTsModule("src/modules/util.ts");
   const text = "one two";
   assert.equal(wordAtOffset(text, 0), "one");
   assert.equal(wordAtOffset(text, 2), "one");
@@ -431,6 +464,22 @@ async function testWordBoundaries() {
   });
   assert.equal(wordRangeAtOffset(text, -1), null);
   assert.equal(wordRangeAtOffset(text, 3), null);
+  const OriginalSegmenter = Intl.Segmenter;
+  let constructions = 0;
+  try {
+    Intl.Segmenter = class extends OriginalSegmenter {
+      constructor(...args) {
+        super(...args);
+        constructions++;
+      }
+    };
+    assert.equal(snapWordAtOffset(text, 1, "en")?.word, "one");
+    assert.equal(snapWordAtOffset(text, 5, "en")?.word, "two");
+    assert.equal(snapWordAtOffset(text, 1, "fr")?.word, "one");
+    assert.equal(constructions, 2, "Segmenter must be reused per language");
+  } finally {
+    Intl.Segmenter = OriginalSegmenter;
+  }
 }
 
 async function testCloudSurfaceFormContract() {
@@ -457,6 +506,124 @@ function fakeRange(node, start, end) {
     endContainer: node,
     endOffset: end,
   };
+}
+
+async function testMutationRelevanceFilters() {
+  const { mutationsContainIframe, hasExternalHighlightMutation } =
+    await loadTsModule("src/modules/domMutations.ts");
+  const iframe = {
+    nodeType: 1,
+    tagName: "IFRAME",
+    querySelector: () => null,
+  };
+  const container = {
+    nodeType: 1,
+    tagName: "DIV",
+    querySelector: (selector) => (selector === "iframe" ? iframe : null),
+  };
+  const text = { nodeType: 3 };
+  assert.equal(
+    mutationsContainIframe([{ addedNodes: [iframe], removedNodes: [] }]),
+    true,
+  );
+  assert.equal(
+    mutationsContainIframe([{ addedNodes: [], removedNodes: [container] }]),
+    true,
+  );
+  assert.equal(
+    mutationsContainIframe([{ addedNodes: [text], removedNodes: [] }]),
+    false,
+  );
+
+  const own = {
+    nodeType: 1,
+    tagName: "DIV",
+    id: "",
+    classList: { contains: (name) => name === "hte-highlight" },
+    closest: () => own,
+  };
+  const page = {
+    nodeType: 1,
+    tagName: "DIV",
+    id: "",
+    classList: { contains: () => false },
+    closest: () => null,
+    parentElement: null,
+  };
+  const external = { ...page };
+  assert.equal(
+    hasExternalHighlightMutation(
+      [{ target: page, addedNodes: [own], removedNodes: [] }],
+      "hte-highlight",
+      "hte-overlay",
+    ),
+    false,
+    "our own mount must not schedule self-healing",
+  );
+  assert.equal(
+    hasExternalHighlightMutation(
+      [{ target: page, addedNodes: [], removedNodes: [own, external] }],
+      "hte-highlight",
+      "hte-overlay",
+    ),
+    true,
+    "PDF text-layer replacement must still schedule self-healing",
+  );
+}
+
+async function testWordMissCache() {
+  const { readWordMiss, writeWordMiss, clearWordMiss } = await loadTsModule(
+    "src/modules/wordMissCache.ts",
+  );
+  const win = {};
+  const start = {};
+  const end = {};
+  const hit = {
+    word: "alpha",
+    range: {
+      startContainer: start,
+      startOffset: 1,
+      endContainer: end,
+      endOffset: 6,
+    },
+  };
+  const bundle = {};
+  writeWordMiss(win, hit, bundle, "gap", 100.2, 50.2, 0);
+  assert.equal(readWordMiss(win, hit, bundle, 100.3, 50.3, 100), "gap");
+  assert.equal(
+    readWordMiss(win, hit, bundle, 102, 50, 100),
+    null,
+    "moving to a new 1px coordinate bucket must retry immediately",
+  );
+  assert.equal(readWordMiss(win, hit, {}, 100, 50, 100), null);
+  assert.equal(readWordMiss(win, hit, bundle, 100, 50, 180), null);
+
+  writeWordMiss(win, hit, bundle, "error", 100, 50, 200);
+  assert.equal(readWordMiss(win, hit, bundle, 100, 50, 449), "error");
+  writeWordMiss(win, hit, bundle, "error", 100, 50, 450);
+  assert.equal(
+    readWordMiss(win, hit, bundle, 100, 50, 800),
+    "error",
+    "consecutive errors must use exponential backoff",
+  );
+  assert.equal(readWordMiss(win, hit, bundle, 100, 50, 950), null);
+  writeWordMiss(win, hit, bundle, "null", 100, 50, 1000);
+  clearWordMiss(win);
+  assert.equal(readWordMiss(win, hit, bundle, 100, 50, 1001), null);
+}
+
+async function testRangeRectReuseContract() {
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  assert.ok(source.includes("return { word, range, rangeRects };"));
+  assert.ok(
+    source.includes(
+      "rangeRects: hit.rangeRects ?? rangeViewportRects(hit.range)",
+    ),
+    "locateWord must reuse the rects already read during DOM hit testing",
+  );
 }
 
 async function testGapKeepInstanceGate() {
@@ -797,9 +964,11 @@ async function testAnnotationCChannelRectsForBothMarkTypes() {
     assert.ok(
       !selectionSource.includes("mouseX") &&
         !selectionSource.includes("mouseY") &&
-        (selectionSource.match(
-          /annotationCtx = \{ attachmentID, reader, pdfRects, pageIndex \}/g,
-        ) || []).length === 2,
+        (
+          selectionSource.match(
+            /annotationCtx = \{ attachmentID, reader, pdfRects, pageIndex \}/g,
+          ) || []
+        ).length === 2,
       "manual and terminology selection paths must share native selection rects",
     );
   } finally {
@@ -1040,6 +1209,9 @@ const tests = [
   ["Zotero note queue/cache", testZoteroNoteQueueAndCache],
   ["Cloud surface-form contract", testCloudSurfaceFormContract],
   ["Maimemo queue/cache rollback", testMaimemoQueueAndFailure],
+  ["mutation relevance filters", testMutationRelevanceFilters],
+  ["word miss coordinate TTL", testWordMissCache],
+  ["range rect reuse contract", testRangeRectReuseContract],
   ["gapKeep instance gate", testGapKeepInstanceGate],
   [
     "Highlight sync invalidation before await",

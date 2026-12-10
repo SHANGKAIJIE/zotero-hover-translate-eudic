@@ -142,6 +142,20 @@ export function wordRangeAtOffset(
  * @param offset caret offset
  * @param lang 语言标签（可选，影响 UAX#29 词边界判定）
  */
+const wordSegmenters = new Map<string, Intl.Segmenter>();
+
+function getWordSegmenter(lang?: string): Intl.Segmenter {
+  const key = lang || "";
+  let segmenter = wordSegmenters.get(key);
+  if (!segmenter) {
+    segmenter = new Intl.Segmenter(lang, { granularity: "word" });
+    // 文档语言通常极少；限制异常语言标签造成的无界增长。
+    if (wordSegmenters.size >= 8) wordSegmenters.clear();
+    wordSegmenters.set(key, segmenter);
+  }
+  return segmenter;
+}
+
 export function snapWordAtOffset(
   text: string,
   offset: number,
@@ -159,7 +173,7 @@ export function snapWordAtOffset(
   // 优先用 Intl.Segmenter（UAX#29，借鉴 Zotero reader.js）
   if ("Segmenter" in Intl) {
     try {
-      const segmenter = new Intl.Segmenter(lang, { granularity: "word" });
+      const segmenter = getWordSegmenter(lang);
       const segIter = segmenter.segment(text) as any;
       const segment = segIter.containing(offset);
       if (segment) {

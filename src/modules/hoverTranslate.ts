@@ -59,6 +59,7 @@ import {
   rangeViewportRects,
   isLocateCancelled,
   type LocatedWord,
+  type ViewportRect,
 } from "../locate/word-locator";
 import {
   beginHighlightSession,
@@ -70,8 +71,18 @@ import {
   trackHighlightElement,
 } from "./highlightElements";
 import { getPdfViewerApp } from "../locate/pdf-access";
-import { clearPageBundleCache } from "../locate/page-bundle";
+import {
+  clearPageBundleCache,
+  getPageBundle,
+  pagePrewarmIndexes,
+  prewarmPageBundles,
+} from "../locate/page-bundle";
 import { finishPopupRequest } from "./popupRequestState";
+import {
+  hasExternalHighlightMutation,
+  mutationsContainIframe,
+} from "./domMutations";
+import { clearWordMiss, readWordMiss, writeWordMiss } from "./wordMissCache";
 
 const HIGHLIGHT_OVERLAY_ID = `${config.addonRef}-highlight-overlay`;
 const HIGHLIGHT_CLASS = `${config.addonRef}-highlight`;
@@ -1251,7 +1262,8 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   try {
     const body = innerWin.document.body;
     if (body && typeof MutationObserver !== "undefined") {
-      winObserver = new MutationObserver(() => {
+      winObserver = new MutationObserver((mutations) => {
+        if (!mutationsContainIframe(mutations)) return;
         if (winObserverTimer != null) innerWin.clearTimeout(winObserverTimer);
         winObserverTimer = innerWin.setTimeout(() => {
           winObserverTimer = null;
@@ -1302,9 +1314,64 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   // 去抖后用 C 快照(live viewport)终态重定位一次。高亮不受影响(自愈
   // observer 负责),此处只管弹窗。
   let tlrDebounceTimer: number | null = null;
-  const onTextLayerRendered = () => {
+  let pagePrewarmTimer: number | null = null;
+  let pagePrewarmIdle: number | null = null;
+  let pagePrewarmVersion = 0;
+  const cancelPagePrewarm = () => {
+    pagePrewarmVersion++;
+    const win = activeWinRef.win;
+    if (pagePrewarmTimer != null) {
+      win.clearTimeout(pagePrewarmTimer);
+      pagePrewarmTimer = null;
+    }
+    if (pagePrewarmIdle != null) {
+      try {
+        (win as any).cancelIdleCallback?.(pagePrewarmIdle);
+      } catch {
+        /* ignore */
+      }
+      pagePrewarmIdle = null;
+    }
+  };
+  const schedulePagePrewarm = (pageNumber?: number) => {
+    cancelPagePrewarm();
+    const version = pagePrewarmVersion;
+    const win = activeWinRef.win;
+    const viewer = getPdfViewerApp(win)?.pdfViewer;
+    const currentPage = Number.isInteger(pageNumber)
+      ? (pageNumber as number) - 1
+      : (viewer?.currentPageNumber ?? 1) - 1;
+    const pageCount = viewer?.pagesCount ?? 0;
+    const indexes = pagePrewarmIndexes(currentPage, pageCount);
+    if (!indexes.length) return;
+    const run = () => {
+      pagePrewarmTimer = null;
+      pagePrewarmIdle = null;
+      if (version !== pagePrewarmVersion) return;
+      void prewarmPageBundles(
+        indexes,
+        () => version === pagePrewarmVersion,
+        // A hover may await this same in-flight promise; never cancel it here.
+        (pageIndex) => getPageBundle(reader, win, pageIndex),
+      );
+    };
+    pagePrewarmTimer = win.setTimeout(() => {
+      pagePrewarmTimer = null;
+      if (version !== pagePrewarmVersion) return;
+      if (typeof (win as any).requestIdleCallback === "function") {
+        pagePrewarmIdle = (win as any).requestIdleCallback(run, {
+          timeout: 800,
+        });
+      } else {
+        pagePrewarmTimer = win.setTimeout(run, 120);
+      }
+    }, 100);
+  };
+  const onTextLayerRendered = (event?: { pageNumber?: number }) => {
     try {
       const win = activeWinRef.win;
+      clearWordMiss(win);
+      schedulePagePrewarm(event?.pageNumber);
       if (!win.document.getElementById(POPUP_ID)) return;
       if (tlrDebounceTimer != null) win.clearTimeout(tlrDebounceTimer);
       tlrDebounceTimer = win.setTimeout(() => {
@@ -1335,6 +1402,8 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   // 此事件兜底窗口不变的场景)。
   const onDocInit = () => {
     try {
+      cancelPagePrewarm();
+      clearWordMiss(activeWinRef.win);
       clearPageBundleCache(reader);
     } catch {
       /* ignore */
@@ -1366,6 +1435,8 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   tryRegisterScale();
 
   const cleanup = () => {
+    cancelPagePrewarm();
+    clearWordMiss(activeWinRef.win);
     try {
       if (scaleRetryTimer != null) {
         (innerWin as any).clearTimeout?.(scaleRetryTimer);
@@ -1670,7 +1741,9 @@ function onReaderMouseMove(
       return;
     }
 
-    // Always track the last hit for keydown-based triggering.
+    // Always track the last hit for keydown-based triggering. Context is
+    // immutable within one DOM word instance, so do not rescan it every frame.
+    const sameContextHit = isSameWordInstance(hit, lastHitRef.get());
     lastHitRef.set(hit);
 
     // Bug B fix: expand ligatures (ﬁ→fi, ﬂ→fl, …) for translation / dedup /
@@ -1680,33 +1753,35 @@ function onReaderMouseMove(
     // the raw word for the consistency check in getWordAtPoint.
     const expandedWord = expandLigatures(hit.word);
 
-    // Extract sentence context from the PDF text node around this word
-    try {
-      const container = hit.range.startContainer;
-      if (container && container.nodeType === 3) {
-        const fullText = (container as Text).data || "";
-        const wStart = hit.range.startOffset;
-        const wEnd = wStart + hit.word.length;
-        // Find start of sentence — walk back from word to delimiter
-        let sStart = 0;
-        for (let i = wStart - 1; i >= 0; i--) {
-          if (".!?\n".includes(fullText[i])) {
-            sStart = i + 1;
-            break;
+    // Extract sentence context only when the DOM word instance changes.
+    if (!sameContextHit) {
+      try {
+        const container = hit.range.startContainer;
+        if (container && container.nodeType === 3) {
+          const fullText = (container as Text).data || "";
+          const wStart = hit.range.startOffset;
+          const wEnd = wStart + hit.word.length;
+          // Find start of sentence — walk back from word to delimiter
+          let sStart = 0;
+          for (let i = wStart - 1; i >= 0; i--) {
+            if (".!?\n".includes(fullText[i])) {
+              sStart = i + 1;
+              break;
+            }
           }
-        }
-        // Find end of sentence — walk forward from word to delimiter
-        let sEnd = fullText.length;
-        for (let i = wEnd; i < fullText.length; i++) {
-          if (".!?\n".includes(fullText[i])) {
-            sEnd = i + 1;
-            break;
+          // Find end of sentence — walk forward from word to delimiter
+          let sEnd = fullText.length;
+          for (let i = wEnd; i < fullText.length; i++) {
+            if (".!?\n".includes(fullText[i])) {
+              sEnd = i + 1;
+              break;
+            }
           }
+          contextLineRef.set(fullText.slice(sStart, sEnd).trim());
         }
-        contextLineRef.set(fullText.slice(sStart, sEnd).trim());
+      } catch {
+        contextLineRef.set("");
       }
-    } catch {
-      contextLineRef.set("");
     }
 
     // Highlight is INDEPENDENT of the hover-translate master switch.
@@ -1937,7 +2012,7 @@ function getWordAtPoint(
   doc: Document,
   x: number,
   y: number,
-): { word: string; range: Range } | null {
+): { word: string; range: Range; rangeRects: ViewportRect[] } | null {
   // Gecko exposes caretPositionFromPoint. Zotero Reader 在用户手动创建高亮/
   // 划线标注后会在文本层上方叠加 annotation layer（SVG 覆盖元素），它拦截
   // caretPositionFromPoint 的命中测试，返回 annotation 元素而非文本节点，
@@ -2146,11 +2221,22 @@ function getWordAtPoint(
     // #30034/#30689 在 zoom/scroll 时 caretRangeFromPoint 返回错误结果），
     // 此校验从源头丢弃"鼠标不在该词 bounding box 内"的误取（报告 §3.5、
     // §6.2 修复点3）。跨行重组词（两段 rect）取任一 rect 包含鼠标即通过。
+    let rangeRects: ViewportRect[] = [];
     try {
       const rects = range.getClientRects();
       if (rects && rects.length > 0) {
-        const hitOk = Array.from(rects).some(
-          (r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom,
+        rangeRects = Array.from(rects).map((r) => ({
+          top: r.top,
+          left: r.left,
+          width: r.width,
+          height: r.height,
+        }));
+        const hitOk = rangeRects.some(
+          (r) =>
+            x >= r.left &&
+            x <= r.left + r.width &&
+            y >= r.top &&
+            y <= r.top + r.height,
         );
         if (!hitOk) return null;
       }
@@ -2158,7 +2244,7 @@ function getWordAtPoint(
       /* 浏览器不支持 getClientRects 时跳过（罕见） */
     }
 
-    return { word, range };
+    return { word, range, rangeRects };
   } catch {
     return null;
   }
@@ -2247,12 +2333,22 @@ function mergeViewportRects(
  * (问题2,2026-08-23)复用,避免污染取词管线全局状态。仅写
  * __hteLastMountDoc/__hteLastMountPageEl(clearHighlight 跨文档清理所需)。
  */
-function mountLocatedHighlight(innerWin: Window, located: LocatedWord) {
+function mountLocatedHighlight(
+  innerWin: Window,
+  located: LocatedWord,
+  style?: { bg: string; blend: string },
+) {
   const doc = innerWin.document;
-  const color = getPref("highlightColor") || "rgba(255,233,79,1.0)";
-  const dark = isDarkMode(innerWin);
-  const blend = dark ? "normal" : "multiply";
-  const bg = dark ? toTranslucent(color, 0.4) : color;
+  let blend: string;
+  let bg: string;
+  if (style) {
+    ({ bg, blend } = style);
+  } else {
+    const color = getPref("highlightColor") || "rgba(255,233,79,1.0)";
+    const dark = isDarkMode(innerWin);
+    blend = dark ? "normal" : "multiply";
+    bg = dark ? toTranslucent(color, 0.4) : color;
+  }
   const { rects: vpRaw, pageEl } = pdfRectsToViewport(
     innerWin,
     located.bundle,
@@ -2383,7 +2479,7 @@ function applyHighlight(
   range: Range,
   located?: LocatedWord | null,
 ) {
-  clearHighlight(innerWin);
+  clearHighlight(innerWin, true);
   const doc = innerWin.document;
   const color = getPref("highlightColor") || "rgba(255,233,79,1.0)";
   const dark = isDarkMode(innerWin);
@@ -2404,7 +2500,7 @@ function applyHighlight(
   if (located) {
     // 纯渲染(不写 __hteLastLocated / 不接自愈 observer —— 那些是取词
     // 管线状态,由调用方按语义决定是否写入)
-    mountLocatedHighlight(innerWin, located);
+    mountLocatedHighlight(innerWin, located, { bg, blend });
     // 记录 C 命中结果，供弹窗锚定 / scalechange reflow 复用
     (innerWin as any).__hteLastLocated = located;
     // 高亮自愈：观察高亮挂载的 pageEl（fixed 兜底时不观察）
@@ -2480,7 +2576,7 @@ function applyHighlight(
  * 悬停中的 mousemove 也会持续重渲染,双保险。锚定词滚出视口即整组清除。
  */
 function applySdtHighlight(innerWin: Window, range: Range) {
-  clearHighlight(innerWin);
+  clearHighlight(innerWin, true);
   const doc = innerWin.document;
   const color = getPref("highlightColor") || "rgba(255,233,79,1.0)";
   const dark = isDarkMode(innerWin);
@@ -2532,11 +2628,11 @@ interface CachedCHit {
 }
 
 function isSameWordInstance(
-  a: { word: string; range: Range },
-  b: { word: string; range: Range },
+  a: { word: string; range: Range } | null | undefined,
+  b: { word: string; range: Range } | null | undefined,
 ): boolean {
   try {
-    if (a.word !== b.word) return false;
+    if (!a || !b || a.word !== b.word) return false;
     const na = a.range.startContainer;
     const nb = b.range.startContainer;
     if (!na || !nb || na !== nb) return false;
@@ -2560,7 +2656,7 @@ function isSameWordInstance(
 async function highlightHit(
   innerWin: Window,
   reader: _ZoteroTypes.ReaderInstance,
-  hit: { word: string; range: Range },
+  hit: { word: string; range: Range; rangeRects?: ViewportRect[] },
   mouseX?: number,
   mouseY?: number,
 ): Promise<LocatedWord | null> {
@@ -2604,48 +2700,70 @@ async function highlightHit(
   }
 
   let located: LocatedWord | null = null;
+  let locateBundle: object | null = null;
+  let reusedMiss = false;
+  let missRecorded = false;
   try {
-    // 传鼠标坐标:让定位管线用真实鼠标位置(PDF 坐标 + 句内消歧),
-    // 而非 A 的 range 中心(range 是浏览器度量,可能带偏差)
-    // 阶段一(B 修复):同时传入 A 通道 range 的视口 rects(range.getClientRects)
-    // ——word-locator 用它们做行归属判定的浏览器权威几何(aRowAnchor),
-    // 消除 viewBox/convertToPdfPoint 换算误差对选行的影响。
-    const result = await locateWord({
-      reader,
-      innerWin,
-      word: hit.word,
-      range: hit.range,
-      rangeRects: rangeViewportRects(hit.range),
-      mouseX,
-      mouseY,
-      // 调整 B（2026-12-01 高亮粘滞修复配套）：词边缘间隙但 DOM 已命中
-      // 单词 → 继续定位而非直接 gap 短路（见 word-locator 调整 B 注释）。
-      allowLocateInGap: true,
-      isCurrent: session.isCurrent,
-    });
-    if (!session.isCurrent()) return null; // 过期,丢弃
-    if (isLocateCancelled(result)) return null; // 取消不是 miss，禁止进入缓存回退
-    // 词间隙(gap):鼠标在词与词之间的空白处 → 不高亮。
-    // 调整 A（2026-12-01 高亮粘滞修复配套）：不再 clearPopup ——
-    // highlightHit 仅在 DOM 命中单词时被调用，弹窗属于该词（用户正朝它
-    // 移动或在它附近）；真正的离词清弹窗由 mousemove 的 !hit 分支 +
-    // 自动关闭计时器负责。实例门控后词边缘更易落入 gap 分支，保留
-    // clearPopup 会造成弹窗闪退。
-    if (result && (result as { gap?: boolean }).gap) {
-      clearHighlight(innerWin);
-      (innerWin as any).__hteLastLocated = null;
-      (innerWin as any).__hteLastRange = null; // 自愈:间隙场景不复活高亮
-      (innerWin as any).__hteCachedC = null; // C 锁定:间隙场景释放
-      return null;
+    // Reuse the same shared page promise as locateWord. A settled short miss
+    // can then skip all geometry/sentence work without cancelling page loading.
+    const pageIndex = findPageIndexFromRange(hit.range);
+    if (pageIndex >= 0) {
+      locateBundle = await getPageBundle(reader, innerWin, pageIndex);
+      if (!session.isCurrent()) return null;
+      if (locateBundle) {
+        const miss = readWordMiss(innerWin, hit, locateBundle, mouseX, mouseY);
+        if (miss === "gap") {
+          clearHighlight(innerWin);
+          (innerWin as any).__hteLastLocated = null;
+          (innerWin as any).__hteLastRange = null;
+          (innerWin as any).__hteCachedC = null;
+          return null;
+        }
+        if (miss) reusedMiss = true;
+      }
     }
-    located = result as LocatedWord | null;
+    if (!reusedMiss) {
+      // 传鼠标坐标:让定位管线用真实鼠标位置(PDF 坐标 + 句内消歧),
+      // 而非 A 的 range 中心(range 是浏览器度量,可能带偏差)。
+      const result = await locateWord({
+        reader,
+        innerWin,
+        word: hit.word,
+        range: hit.range,
+        rangeRects: hit.rangeRects ?? rangeViewportRects(hit.range),
+        mouseX,
+        mouseY,
+        allowLocateInGap: true,
+        isCurrent: session.isCurrent,
+      });
+      if (!session.isCurrent()) return null; // 过期,丢弃
+      if (isLocateCancelled(result)) return null; // 取消不进入 miss 缓存
+      // gap 不高亮但保留弹窗；同实例短时复用，坐标或 bundle 变化立即重试。
+      if (result && (result as { gap?: boolean }).gap) {
+        if (locateBundle) {
+          writeWordMiss(innerWin, hit, locateBundle, "gap", mouseX, mouseY);
+          missRecorded = true;
+        }
+        clearHighlight(innerWin);
+        (innerWin as any).__hteLastLocated = null;
+        (innerWin as any).__hteLastRange = null;
+        (innerWin as any).__hteCachedC = null;
+        return null;
+      }
+      located = result as LocatedWord | null;
+    }
   } catch {
     if (!session.isCurrent()) return null; // 过期,丢弃
+    if (locateBundle) {
+      writeWordMiss(innerWin, hit, locateBundle, "error", mouseX, mouseY);
+      missRecorded = true;
+    }
     located = null;
   }
   if (!session.isCurrent()) return null; // 过期,丢弃
 
   if (located) {
+    clearWordMiss(innerWin);
     // C 通道成功 → 更新锁定缓存并渲染 C(精确)
     (innerWin as any).__hteCachedC = {
       word: hit.word,
@@ -2674,6 +2792,10 @@ async function highlightHit(
     }
   } catch {
     /* ignore */
+  }
+
+  if (locateBundle && !reusedMiss && !missRecorded) {
+    writeWordMiss(innerWin, hit, locateBundle, "null", mouseX, mouseY);
   }
 
   // ── 2026-08-12 隐藏 A 通道高亮 ──
@@ -2807,8 +2929,8 @@ function shouldKeepHighlightInGap(
  * + innerWin.document。不递归遍历 iframe 树(高频 mousemove 卡顿主源),
  * 不维护全局历史 Set(内存只增不减)。
  */
-function clearHighlight(innerWin: Window) {
-  (innerWin as any).__hteLastAppliedHit = null;
+function clearHighlight(innerWin: Window, preserveAppliedHit = false) {
+  if (!preserveAppliedHit) (innerWin as any).__hteLastAppliedHit = null;
   // 阶段 2：正常清场只遍历本窗口实际挂载的元素；首次调用仍清扫旧版 DOM。
   if (clearTrackedHighlightElements(innerWin)) return;
   const docs = new Set<Document>();
@@ -2889,8 +3011,17 @@ function observeHighlightPage(innerWin: Window, pageEl: HTMLElement | null) {
       timer: null,
       healing: false,
     };
-    state.observer = new MutationObserver(() => {
+    state.observer = new MutationObserver((mutations) => {
       try {
+        if (
+          !hasExternalHighlightMutation(
+            mutations,
+            HIGHLIGHT_CLASS,
+            HIGHLIGHT_OVERLAY_ID,
+          )
+        ) {
+          return;
+        }
         // 快速短路：用户不在词上（lastRange 已清）→ 无需自愈
         if (!(innerWin as any).__hteLastRange) return;
         if (state.timer != null) innerWin.clearTimeout(state.timer);
@@ -4428,8 +4559,7 @@ async function buildAnnotationCtxFromButton(
   const hasRects = !!(located?.rects && located.rects.length);
   // 快照归属于当前弹窗即可复用；located.word 与弹窗词不同可能只是
   // 复合词分段，不能再把它误判为陈旧快照并等待一次重复定位。
-  const snapshotUsable =
-    hasRects && !!word && popup?.dataset.word === word;
+  const snapshotUsable = hasRects && !!word && popup?.dataset.word === word;
   if (snapshotUsable) {
     return {
       attachmentID: (reader as any).itemID as number,
