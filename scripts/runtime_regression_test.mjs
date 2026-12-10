@@ -145,6 +145,38 @@ async function testPageBundleLRU() {
   delete globalThis.__hteLRUCalls;
 }
 
+async function testWordbookStoragePlatforms() {
+  const prefs = {};
+  const { hasWordbookStorage } = await loadTsModule(
+    "src/modules/wordbookStorage.ts",
+    {
+      "../utils/prefs":
+        "export function getPref(key) { return globalThis.__hteStoragePrefs[key]; }",
+    },
+  );
+  globalThis.__hteStoragePrefs = prefs;
+  for (const platform of ["zotero", "local"]) {
+    prefs.wordbookPlatform = platform;
+    assert.equal(
+      hasWordbookStorage(),
+      true,
+      `${platform} must expose add-word buttons without an API token (issue #5)`,
+    );
+  }
+  for (const [platform, tokenKey] of [
+    ["eudic", "eudicToken"],
+    ["maimemo", "maimemoToken"],
+    ["shanbay", "shanbayToken"],
+  ]) {
+    prefs.wordbookPlatform = platform;
+    prefs[tokenKey] = "";
+    assert.equal(hasWordbookStorage(), false);
+    prefs[tokenKey] = "token";
+    assert.equal(hasWordbookStorage(), true);
+  }
+  delete globalThis.__hteStoragePrefs;
+}
+
 async function testLocalWordbook() {
   const { addWord, getWords } = await loadTsModule(
     "src/modules/localWordbook.ts",
@@ -735,6 +767,41 @@ async function testAnnotationCChannelRectsForBothMarkTypes() {
       ],
       "highlight and underline must persist the exact v0.3.7 C-channel rects",
     );
+    assert.equal(
+      await syncWordAnnotation({
+        attachmentID: 7,
+        word: "selected",
+        translation: "",
+        pageIndex: 4,
+        pdfRects: [[50, 60, 70, 80]],
+        // Deliberately poison the context: selection rects must still win.
+        mouseX: 999,
+        mouseY: 999,
+      }),
+      true,
+    );
+    assert.equal(
+      locateInputs.length,
+      2,
+      "selection must never relocate to the pointer word (issue #3)",
+    );
+    assert.deepEqual(
+      saved[2].position,
+      { pageIndex: 4, rects: [[50, 60, 70, 80]] },
+      "the native selection position must be persisted verbatim",
+    );
+    const selectionSource = await readFile(
+      path.join(root, "src/modules/selectionButton.ts"),
+      "utf8",
+    );
+    assert.ok(
+      !selectionSource.includes("mouseX") &&
+        !selectionSource.includes("mouseY") &&
+        (selectionSource.match(
+          /annotationCtx = \{ attachmentID, reader, pdfRects, pageIndex \}/g,
+        ) || []).length === 2,
+      "manual and terminology selection paths must share native selection rects",
+    );
   } finally {
     if (previousZotero === undefined) delete globalThis.Zotero;
     else globalThis.Zotero = previousZotero;
@@ -968,6 +1035,7 @@ const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
   ["page bundle bounded LRU", testPageBundleLRU],
+  ["wordbook storage platforms issue #5", testWordbookStoragePlatforms],
   ["Local CSV queue/cache/external edit", testLocalWordbook],
   ["Zotero note queue/cache", testZoteroNoteQueueAndCache],
   ["Cloud surface-form contract", testCloudSurfaceFormContract],
