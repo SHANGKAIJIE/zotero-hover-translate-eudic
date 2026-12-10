@@ -742,31 +742,55 @@ async function testMultiWindowRateLimit() {
 
 async function testPageBundleRetry() {
   globalThis.__hteTestPageCalls = 0;
-  const mod = await loadTsModule("src/locate/page-bundle.ts", {
-    "./pdf-access": `export async function fetchPageDataCompact() {
-      globalThis.__hteTestPageCalls++;
-      if (globalThis.__hteTestPageCalls === 1) return null;
-      return { viewBox: [0,0,100,100], chars: [{ c: 'a', rect: [0,0,10,10], inlineRect: [0,0,10,10], origin: [0,0], fontName: 'f', fontSize: 10, wordBreakAfter: true }] };
-    }
-    export function rawCharToWordChar(raw, i) { return { ...raw, offset: i }; }`,
-  });
-  const reader = {};
-  const win = {};
-  assert.equal(await mod.getPageBundle(reader, win, 0), null);
-  const ready = await mod.getPageBundle(reader, win, 0);
-  assert.equal(ready.pageText, "a");
-  assert.equal(
-    globalThis.__hteTestPageCalls,
-    2,
-    "a failed page lookup must be retryable",
-  );
-  assert.equal(
-    await mod.getPageBundle(reader, win, 0),
-    ready,
-    "successful pages remain cached",
-  );
-  assert.equal(globalThis.__hteTestPageCalls, 2);
-  delete globalThis.__hteTestPageCalls;
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    const mod = await loadTsModule("src/locate/page-bundle.ts", {
+      "./pdf-access": `export async function fetchPageDataCompact() {
+        globalThis.__hteTestPageCalls++;
+        if (globalThis.__hteTestPageCalls === 1) return null;
+        return { viewBox: [0,0,100,100], chars: [{ c: 'a', rect: [0,0,10,10], inlineRect: [0,0,10,10], origin: [0,0], fontName: 'f', fontSize: 10, wordBreakAfter: true }] };
+      }
+      export function rawCharToWordChar(raw, i) { return { ...raw, offset: i }; }`,
+    });
+    const reader = {};
+    const win = {};
+    const failed = mod.getPageBundle(reader, win, 0);
+    assert.strictEqual(
+      mod.getPageBundle(reader, win, 0),
+      failed,
+      "concurrent callers must share the in-flight page request",
+    );
+    assert.equal(await failed, null);
+    assert.strictEqual(
+      mod.getPageBundle(reader, win, 0),
+      failed,
+      "failure backoff must reuse the settled null instead of refetching",
+    );
+    assert.equal(globalThis.__hteTestPageCalls, 1);
+
+    now += mod.PAGE_BUNDLE_FAILURE_RETRY_MS + 1;
+    const readyPromise = mod.getPageBundle(reader, win, 0);
+    assert.notStrictEqual(
+      readyPromise,
+      failed,
+      "an expired failure must become retryable",
+    );
+    const ready = await readyPromise;
+    assert.equal(ready.pageText, "a");
+    assert.equal(globalThis.__hteTestPageCalls, 2);
+    assert.strictEqual(
+      mod.getPageBundle(reader, win, 0),
+      readyPromise,
+      "successful pages remain cached",
+    );
+    assert.equal(await readyPromise, ready);
+    assert.equal(globalThis.__hteTestPageCalls, 2);
+  } finally {
+    Date.now = realNow;
+    delete globalThis.__hteTestPageCalls;
+  }
 }
 
 async function testZoteroNoteReadWriteQueue() {
@@ -931,7 +955,7 @@ const tests = [
   ["audio lifecycle and failure separation", testAudioLifecycleAndFailure],
   ["popup pending request state", testPopupRequestState],
   ["multi-window API rate limiting", testMultiWindowRateLimit],
-  ["page bundle retry after not-ready", testPageBundleRetry],
+  ["page bundle shared failure backoff and retry", testPageBundleRetry],
   ["spatial index equivalence", testSpatialIndexEquivalence],
   ["Zotero note read/write transaction queue", testZoteroNoteReadWriteQueue],
   ["Maimemo read/write transaction queue", testMaimemoReadWriteQueue],

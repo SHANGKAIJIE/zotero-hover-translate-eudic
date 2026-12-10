@@ -21,14 +21,23 @@ import { fetchPageDataCompact, rawCharToWordChar } from "./pdf-access";
 
 /**
  * 每 reader × 每窗口 × 每页缓存（v0.3.5 加固）：
- *   reader → innerWin → { pageIndex → Promise<PageBundle | null> }
+ *   reader → innerWin → { pageIndex → PageBundleCacheEntry }
  * 双层 key 防御「同 reader 换文档」：文档替换若重建 viewer iframe，
  * innerWin 变化 → 自动落到新缓存；配合 hoverTranslate 的 documentinit
  * 事件清理，双保险覆盖窗口不变的场景。
  */
+interface PageBundleCacheEntry {
+  promise: Promise<PageBundle | null>;
+  settled: boolean;
+  /** Failed lookups remain shared until this deadline, then become retryable. */
+  retryAfter: number;
+}
+
+export const PAGE_BUNDLE_FAILURE_RETRY_MS = 500;
+
 const pageBundleCache = new WeakMap<
   object,
-  Map<Window, Map<number, Promise<PageBundle | null>>>
+  Map<Window, Map<number, PageBundleCacheEntry>>
 >();
 
 /**
@@ -178,7 +187,13 @@ export function getPageBundle(
     pageMap = new Map();
     winMap.set(innerWin, pageMap);
   }
-  if (pageMap.has(pageIndex)) return pageMap.get(pageIndex)!;
+  const cached = pageMap.get(pageIndex);
+  if (
+    cached &&
+    (!cached.settled || cached.retryAfter === 0 || Date.now() < cached.retryAfter)
+  ) {
+    return cached.promise;
+  }
 
   const promise = (async (): Promise<PageBundle | null> => {
     try {
@@ -202,10 +217,20 @@ export function getPageBundle(
     }
   })();
 
-  pageMap.set(pageIndex, promise);
+  const entry: PageBundleCacheEntry = {
+    promise,
+    settled: false,
+    retryAfter: 0,
+  };
+  pageMap.set(pageIndex, entry);
   void promise.then((bundle) => {
-    // PDF 页面尚未加载/暂时失败不应成为该页的永久缓存结果；下一次取词可重试。
-    if (!bundle && pageMap.get(pageIndex) === promise) pageMap.delete(pageIndex);
+    entry.settled = true;
+    if (!bundle && pageMap.get(pageIndex) === entry) {
+      // Do not turn a not-ready/failed page into a permanent null, but also do
+      // not let continuous pointer movement restart the same failed request
+      // on every frame. All callers share the settled failure during backoff.
+      entry.retryAfter = Date.now() + PAGE_BUNDLE_FAILURE_RETRY_MS;
+    }
   });
   return promise;
 }

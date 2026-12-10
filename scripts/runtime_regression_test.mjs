@@ -375,7 +375,12 @@ async function testCloudSurfaceFormContract() {
 // 2026-12-01 高亮粘滞修复:gap 保持只能复用「同一 DOM 单词实例」的结果。
 // Range 用普通对象代替 —— gapKeep 只读取起止容器/偏移属性,不调用 Range API。
 function fakeRange(node, start, end) {
-  return { startContainer: node, startOffset: start, endContainer: node, endOffset: end };
+  return {
+    startContainer: node,
+    startOffset: start,
+    endContainer: node,
+    endOffset: end,
+  };
 }
 
 async function testGapKeepInstanceGate() {
@@ -566,6 +571,139 @@ async function testAddWordCtxStaleSnapshotGuard() {
   }
 }
 
+async function testHighlightSessionTickets() {
+  const { beginHighlightSession, invalidateHighlightSession } =
+    await loadTsModule("src/modules/highlightSession.ts");
+  const win = {};
+  const first = beginHighlightSession(win);
+  assert.equal(first.isCurrent(), true);
+  assert.equal(win.__hteHighlightSeq, first.seq);
+
+  const second = beginHighlightSession(win);
+  assert.equal(
+    first.isCurrent(),
+    false,
+    "a newer word invalidates the old task",
+  );
+  assert.equal(second.isCurrent(), true);
+  assert.ok(second.seq > first.seq);
+
+  const invalidated = invalidateHighlightSession(win);
+  assert.equal(
+    second.isCurrent(),
+    false,
+    "leaving a word invalidates pending work",
+  );
+  assert.equal(win.__hteHighlightSeq, invalidated);
+  const third = beginHighlightSession(win);
+  assert.equal(third.isCurrent(), true);
+  assert.ok(third.seq > invalidated);
+}
+
+async function testLocateCancellationResumeGate() {
+  const pageBundleStub = `
+    export function contextAroundWord() { throw new Error('stale context read'); }
+    export function fullAnchorRect() { throw new Error('stale anchor read'); }
+    export function getClosestWord() { throw new Error('stale closest-word read'); }
+    export function getPageBundle() {
+      globalThis.__hteLocatePageCalls++;
+      return globalThis.__hteLocatePagePromise;
+    }
+    export function hasCharAtPoint() { throw new Error('stale gap read'); }
+    export function normalizeWord(value) { return value; }
+    export function rectsDist() { throw new Error('stale rect read'); }
+    export function rectsForAnchors() { throw new Error('stale rect build'); }
+  `;
+  const { locateWord, isLocateCancelled } = await loadTsModule(
+    "src/locate/word-locator.ts",
+    {
+      "./page-bundle": pageBundleStub,
+      "./sentence-locator":
+        "export function sentenceAtPoint() { throw new Error('stale sentence read'); }",
+      "../modules/util":
+        "export function expandLigatures(value) { return value; }",
+    },
+  );
+  const page = {
+    matches: () => true,
+    getAttribute: () => "1",
+    parentElement: null,
+  };
+  const range = { startContainer: { parentElement: page } };
+  const input = {
+    reader: {},
+    innerWin: {},
+    word: "alpha",
+    range,
+  };
+  globalThis.__hteLocatePageCalls = 0;
+  globalThis.__hteLocatePagePromise = new Promise((resolve) => {
+    globalThis.__hteResolveLocatePage = resolve;
+  });
+  let current = true;
+  try {
+    const pending = locateWord({ ...input, isCurrent: () => current });
+    assert.equal(globalThis.__hteLocatePageCalls, 1);
+    current = false;
+    const bundle = Object.create(null);
+    for (const key of [
+      "anchors",
+      "chars",
+      "words",
+      "pageText",
+      "normalizedText",
+      "normalizedToOriginal",
+      "viewBox",
+    ]) {
+      Object.defineProperty(bundle, key, {
+        get() {
+          throw new Error(`stale task accessed bundle.${key}`);
+        },
+      });
+    }
+    globalThis.__hteResolveLocatePage(bundle);
+    const cancelled = await pending;
+    assert.deepEqual(cancelled, { cancelled: true });
+    assert.equal(isLocateCancelled(cancelled), true);
+
+    globalThis.__hteLocatePagePromise = Promise.resolve(null);
+    const active = await locateWord({ ...input, isCurrent: () => true });
+    assert.equal(
+      active,
+      null,
+      "an active not-ready page remains a normal miss",
+    );
+    assert.equal(isLocateCancelled(active), false);
+  } finally {
+    delete globalThis.__hteLocatePageCalls;
+    delete globalThis.__hteLocatePagePromise;
+    delete globalThis.__hteResolveLocatePage;
+  }
+
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const awaitIndex = source.indexOf("await locateWord(");
+  const callEnd = source.indexOf("});", awaitIndex);
+  assert.ok(
+    source.slice(awaitIndex, callEnd).includes("isCurrent: session.isCurrent"),
+    "highlightHit must pass its session ticket into locateWord",
+  );
+  const cancelledIndex = source.indexOf(
+    "isLocateCancelled(result)",
+    awaitIndex,
+  );
+  const gapIndex = source.indexOf(
+    "(result as { gap?: boolean }).gap",
+    awaitIndex,
+  );
+  assert.ok(
+    cancelledIndex > awaitIndex && cancelledIndex < gapIndex,
+    "cancelled work must return before gap handling and cached fallback",
+  );
+}
+
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
@@ -574,9 +712,14 @@ const tests = [
   ["Cloud surface-form contract", testCloudSurfaceFormContract],
   ["Maimemo queue/cache rollback", testMaimemoQueueAndFailure],
   ["gapKeep instance gate", testGapKeepInstanceGate],
-  ["Highlight sync invalidation before await", testHighlightHitInvalidatesBeforeAwait],
+  [
+    "Highlight sync invalidation before await",
+    testHighlightHitInvalidatesBeforeAwait,
+  ],
   ["gap branch keeps popup", testGapBranchKeepsPopup],
   ["allowLocateInGap contract", testAllowLocateInGapContract],
+  ["highlight session tickets", testHighlightSessionTickets],
+  ["locate cancellation resume gate", testLocateCancellationResumeGate],
   ["add-word ctx stale snapshot guard", testAddWordCtxStaleSnapshotGuard],
 ];
 for (const [name, test] of tests) {

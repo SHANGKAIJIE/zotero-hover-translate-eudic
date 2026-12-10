@@ -57,10 +57,29 @@ export interface LocateWordInput {
    * 注释同步等调用方不传，gap 语义不变。
    */
   allowLocateInGap?: boolean;
+  /**
+   * Read-only session check evaluated at asynchronous resume boundaries.
+   * It never cancels the shared PageBundle request used by other hover tasks.
+   */
+  isCurrent?: () => boolean;
 }
 
-/** 定位结果：命中词 / 词间隙（词间空白处）/ 失败。 */
-export type LocateResult = LocatedWord | null | { gap: true };
+export interface LocateCancelled {
+  cancelled: true;
+}
+
+/** 定位结果：命中词 / 词间隙（词间空白处）/ 会话已取消 / 失败。 */
+export type LocateResult =
+  | LocatedWord
+  | null
+  | { gap: true }
+  | LocateCancelled;
+
+export function isLocateCancelled(
+  result: LocateResult,
+): result is LocateCancelled {
+  return !!(result as LocateCancelled | null)?.cancelled;
+}
 
 /** 上下文指纹（A 侧 DOM 提取）。 */
 interface DomContext {
@@ -75,6 +94,7 @@ interface DomContext {
  * 单词定位主入口。返回：
  *  - LocatedWord：命中；
  *  - { gap: true }：鼠标在词间空白处（不高亮、不显示弹窗）；
+ *  - { cancelled: true }：会话已过期，调用方不得写入失败缓存或旧高亮；
  *  - null：定位失败（调用方走既有兜底）。
  */
 export async function locateWord(
@@ -89,8 +109,11 @@ export async function locateWord(
       return null;
     }
 
-    // 2. 单流页面数据
+    // 2. 单流页面数据。共享请求本身不因某个悬停过期而取消；
+    // 但每个调用者在恢复后先检查自己的会话，再进入同步定位计算。
+    if (input.isCurrent && !input.isCurrent()) return { cancelled: true };
     const bundle = await getPageBundle(reader, innerWin, pageIndex);
+    if (input.isCurrent && !input.isCurrent()) return { cancelled: true };
     if (!bundle) {
       logLocate(`locateWord: no bundle page ${pageIndex}`);
       return null;
@@ -131,6 +154,7 @@ export async function locateWord(
     // 调整 B：词边缘继续定位但失败 → 仍按 gap 语义返回（调用方不高亮）。
     return wasGap ? { gap: true } : null;
   } catch (e) {
+    if (input.isCurrent && !input.isCurrent()) return { cancelled: true };
     logLocate(`locateWord error: ${String((e as any)?.message || e)}`);
     return null;
   }

@@ -57,8 +57,13 @@ import {
   wordAnchorFromLocated,
   isInGap,
   rangeViewportRects,
+  isLocateCancelled,
   type LocatedWord,
 } from "../locate/word-locator";
+import {
+  beginHighlightSession,
+  invalidateHighlightSession,
+} from "./highlightSession";
 import { getPdfViewerApp } from "../locate/pdf-access";
 import { clearPageBundleCache } from "../locate/page-bundle";
 // 阶段 1（2026-12-01）：加词链路快照陈旧时用它从弹窗锚定的 Range 推导 PDF
@@ -534,8 +539,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     if (!isContentViewerWindow(win)) {
       for (const w of targets) {
         try {
-          (w as any).__hteHighlightSeq =
-            ((w as any).__hteHighlightSeq || 0) + 1;
+          invalidateHighlightSession(w);
           clearHighlight(w);
         } catch {
           /* ignore */
@@ -798,8 +802,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
         sweepPreheatTimer = null;
       }
       // 递增序号使飞行中的 highlightHit 失效,避免其完成后复活已清除的高亮
-      (activeWinRef.win as any).__hteHighlightSeq =
-        ((activeWinRef.win as any).__hteHighlightSeq || 0) + 1;
+      invalidateHighlightSession(activeWinRef.win);
       clearHighlight(activeWinRef.win);
     } catch {
       /* suppress */
@@ -1656,8 +1659,7 @@ function onReaderMouseMove(
         cancelPendingHover();
         // Moved off a word — clear highlight but keep popup (timer closes it).
         // 递增序号使飞行中的 highlightHit 失效,避免其完成后复活已清除的高亮。
-        (innerWin as any).__hteHighlightSeq =
-          ((innerWin as any).__hteHighlightSeq || 0) + 1;
+        invalidateHighlightSession(innerWin);
         // 问题2配套:指针在弹窗锚定区内时不清高亮 —— 视觉由联动高亮接管
         // (覆盖 hit=null 空白区与命中弹窗内文本两种情况)。
         if (!inPopupZone && !hitInPopup) {
@@ -2585,8 +2587,7 @@ async function highlightHit(
   // 快速移动时多个 highlightHit 并发,后发起的不一定后完成,会乱序覆盖
   // 高亮。用 per-window 递增序号标记:任何新的 mousemove / 主动清除都会
   // 递增序号,使旧任务失效,只有「最新一次」允许落盘(applyHighlight/清除)。
-  const seq = ((innerWin as any).__hteHighlightSeq || 0) + 1;
-  (innerWin as any).__hteHighlightSeq = seq;
+  const session = beginHighlightSession(innerWin);
   (innerWin as any).__hteLastRange = hit.range;
 
   // ── Zotero 10 阅读模式(SDT)分支 ──
@@ -2639,8 +2640,10 @@ async function highlightHit(
       // 调整 B（2026-12-01 高亮粘滞修复配套）：词边缘间隙但 DOM 已命中
       // 单词 → 继续定位而非直接 gap 短路（见 word-locator 调整 B 注释）。
       allowLocateInGap: true,
+      isCurrent: session.isCurrent,
     });
-    if ((innerWin as any).__hteHighlightSeq !== seq) return null; // 过期,丢弃
+    if (!session.isCurrent()) return null; // 过期,丢弃
+    if (isLocateCancelled(result)) return null; // 取消不是 miss，禁止进入缓存回退
     // 词间隙(gap):鼠标在词与词之间的空白处 → 不高亮。
     // 调整 A（2026-12-01 高亮粘滞修复配套）：不再 clearPopup ——
     // highlightHit 仅在 DOM 命中单词时被调用，弹窗属于该词（用户正朝它
@@ -2656,10 +2659,10 @@ async function highlightHit(
     }
     located = result as LocatedWord | null;
   } catch {
-    if ((innerWin as any).__hteHighlightSeq !== seq) return null; // 过期,丢弃
+    if (!session.isCurrent()) return null; // 过期,丢弃
     located = null;
   }
-  if ((innerWin as any).__hteHighlightSeq !== seq) return null; // 过期,丢弃
+  if (!session.isCurrent()) return null; // 过期,丢弃
 
   if (located) {
     // C 通道成功 → 更新锁定缓存并渲染 C(精确)
@@ -5638,8 +5641,7 @@ function injectPopupStyle(innerWin: Window) {
 
 function clearHover(innerWin: Window) {
   // 使飞行中的 highlightHit 任务失效(递增序号),避免其完成后复活已清除的高亮
-  (innerWin as any).__hteHighlightSeq =
-    ((innerWin as any).__hteHighlightSeq || 0) + 1;
+  invalidateHighlightSession(innerWin);
   clearHighlight(innerWin);
   clearPopup(innerWin);
   // 自愈:用户主动放弃(划词/点击弹窗外/非 PDF 区域) → 清空 lastRange,不复活高亮
