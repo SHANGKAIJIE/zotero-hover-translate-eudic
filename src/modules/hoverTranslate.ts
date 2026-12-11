@@ -2013,54 +2013,52 @@ function getWordAtPoint(
   x: number,
   y: number,
 ): { word: string; range: Range; rangeRects: ViewportRect[] } | null {
-  // Gecko exposes caretPositionFromPoint. Zotero Reader 在用户手动创建高亮/
-  // 划线标注后会在文本层上方叠加 annotation layer（SVG 覆盖元素），它拦截
-  // caretPositionFromPoint 的命中测试，返回 annotation 元素而非文本节点，
-  // 导致取词失效（必须先点击一下才能恢复）。
-  // Zotero 没有内置 "reading-caret-position" class。这里改为在取词期间临时
-  // 禁用 annotation 层 pointer-events,取词后立即恢复,不依赖任何 Zotero 内部
-  // 实现。
-  // 选择器覆盖两种注解覆盖层:
-  //   - ".annotationLayer":pdf.js 原生注解层(Zotero 9 PDF 模式)
-  //   - "#annotation-overlay":Zotero 10 DOMView(含 SDT 阅读模式)的 React
-  //     注解 shadow-root 宿主,它会拦截 caretPositionFromPoint 命中测试。
-  const layers = doc.querySelectorAll(
-    ".annotationLayer, #annotation-overlay",
-  ) as NodeListOf<HTMLElement>;
-  // 收集需要临时禁用的全部元素：宿主 + shadow root 内所有后代。
-  // 关键(2026-08-23 实证修复):阅读模式(SDT/DOMView)的 #annotation-overlay
-  // 是 attachShadow({mode:"open"}) 宿主（zotero/reader dom-view.tsx:374），
-  // 其 shadow 内部每个标注矩形 .annotation-div 显式声明
-  // pointer-events:auto（annotations.scss，供点击弹出标注菜单）。CSS 规则
-  // "父 none + 子显式 auto → 子仍可命中"意味着仅禁用宿主无效——高亮/
-  // 下划线矩形仍拦截 caretPositionFromPoint → 返回注解元素而非文本节点
-  // → 该文本取词失效。必须递归进 shadowRoot 把后代一并禁用。
-  // （PDF 模式走 C 通道 word-locator 定位，不经过本函数，不受影响。）
-  const disabled: HTMLElement[] = [];
-  const prevPE: string[] = [];
-  const suppress = (el: HTMLElement) => {
-    disabled.push(el);
-    prevPE.push(el.style.pointerEvents);
-    el.style.pointerEvents = "none";
-    // 穿透 open shadow root（标注矩形的显式 auto 必须逐个覆盖）
+  // 先在未修改任何样式的情况下命中正文。普通文字占绝大多数，直接得到文本
+  // 节点时无需查询 annotation layer，更无需反复写 pointer-events 触发样式失效。
+  // 只有覆盖层确实遮挡 caret 时，才走下面的禁用/恢复兼容路径。
+  if (typeof (doc as any).caretPositionFromPoint !== "function") return null;
+  const readCaretPosition = () => {
     try {
-      el.shadowRoot?.querySelectorAll<HTMLElement>("*").forEach(suppress);
+      return (doc as any).caretPositionFromPoint(x, y);
     } catch {
-      /* ignore */
+      return null;
     }
   };
-  layers.forEach(suppress);
-  let cp: any = null;
-  try {
-    cp = (doc as any).caretPositionFromPoint
-      ? (doc as any).caretPositionFromPoint(x, y)
-      : null;
-  } finally {
-    for (let i = disabled.length - 1; i >= 0; i--) {
+  let cp: any = readCaretPosition();
+  const directNode = cp?.offsetNode;
+  const directText =
+    directNode?.nodeType === 3 &&
+    !directNode.parentElement?.closest(".annotationLayer, #annotation-overlay");
+
+  if (!directText) {
+    // ".annotationLayer" 是 pdf.js 原生注解层；"#annotation-overlay" 是
+    // Zotero 10 DOMView/SDT 的 shadow-root 宿主。宿主及其 open shadow root
+    // 后代都要禁用，因为后代可能显式设置 pointer-events:auto。
+    const layers = doc.querySelectorAll(
+      ".annotationLayer, #annotation-overlay",
+    ) as NodeListOf<HTMLElement>;
+    const disabled: HTMLElement[] = [];
+    const prevPE: string[] = [];
+    const suppress = (el: HTMLElement) => {
+      disabled.push(el);
+      prevPE.push(el.style.pointerEvents);
+      el.style.pointerEvents = "none";
       try {
-        disabled[i].style.pointerEvents = prevPE[i];
+        el.shadowRoot?.querySelectorAll<HTMLElement>("*").forEach(suppress);
       } catch {
         /* ignore */
+      }
+    };
+    layers.forEach(suppress);
+    try {
+      cp = readCaretPosition();
+    } finally {
+      for (let i = disabled.length - 1; i >= 0; i--) {
+        try {
+          disabled[i].style.pointerEvents = prevPE[i];
+        } catch {
+          /* ignore */
+        }
       }
     }
   }
@@ -3312,6 +3310,25 @@ async function doTranslate(
     }
     return p;
   };
+  // 本地 CSV/Zotero 笔记及注释需要完整词典时，与简译并行请求，避免把两段
+  // 网络等待串成一次加词延迟。fetchDictResult 自身去重并缓存失败淘汰。
+  const needDictForAnnotation =
+    getPref("enableAnnotationSync") && getPref("enableAnnotationTranslate");
+  const syncToLocal = getPref("syncToLocal") as string;
+  const needFullDictForWordbook =
+    !!wordBtn &&
+    (getPref("wordbookPlatform") === "local" ||
+      getPref("wordbookPlatform") === "zotero" ||
+      syncToLocal === "local" ||
+      syncToLocal === "zotero" ||
+      needDictForAnnotation);
+  const dictWord = getPref("lemmaMode") === "lemma" ? toLemma(word) : word;
+  const wordbookDictPromise =
+    needFullDictForWordbook &&
+    (getPref("translateEngine") !== "dict" || dictWord !== word)
+      ? fetchDictResult(dictWord, reader)
+      : null;
+
   if (getPref("translateEngine") === "dict") {
     // Dict engine (faster): query dictSource and extract first definition.
     // 直接查询用户悬停的原文词，不做词形还原——词形还原（lemmaMode）只用于
@@ -3394,32 +3411,11 @@ async function doTranslate(
   // For local platform, fetch full dictionary result for exp + phon
   let expText = (tr.result || "").trim();
   let phonText = "";
-  // Also fetch full dictionary result when annotation sync + annotation
-  // translate is enabled, so the annotation comment/body contains the full
-  // dictionary entry instead of just the short translation.
-  const needDictForAnnotation =
-    getPref("enableAnnotationSync") && getPref("enableAnnotationTranslate");
-  // 「同步至本地」场景同样需要完整字典释义（CSV / Zotero 笔记写入 exp+phon），
-  // 不应受注释同步开关限制（2026-08-24 修复：平台为云端 + 同步至本地时
-  // 完整释义依赖被错误绑定到注释开关，导致 CSV 缺音标/只有简译）。
-  const syncToLocal = getPref("syncToLocal") as string;
-  if (
-    wordBtn &&
-    (getPref("wordbookPlatform") === "local" ||
-      getPref("wordbookPlatform") === "zotero" ||
-      syncToLocal === "local" ||
-      syncToLocal === "zotero" ||
-      needDictForAnnotation)
-  ) {
-    // Determine which word to query: when lemma mode is on, use the
-    // headword so phon/exp match the stored word (not the inflected form).
-    const dictWord = getPref("lemmaMode") === "lemma" ? toLemma(word) : word;
-    // 词典引擎已经在上面取得完整响应；词头相同时直接复用，避免重复请求。
-    // 翻译引擎的结果始终只是简译，必须另查词典。词形还原改变词头时也要
-    // 重查，使释义、音标与最终保存的词头一致；重查失败可保留原词的完整
-    // 词典响应，但不能把首条简释误当成完整词典释义。
-    if (getPref("translateEngine") !== "dict" || dictWord !== word) {
-      dictResult = (await fetchDictResult(dictWord, reader)) || dictResult;
+  if (needFullDictForWordbook) {
+    // 词典请求已在简译开始前发射；词头相同时复用词典引擎上面的响应。
+    // 重查失败可保留原词完整响应，但不能把首条简释误当完整释义。
+    if (wordbookDictPromise) {
+      dictResult = (await wordbookDictPromise) || dictResult;
     }
     if (dictResult?.result) {
       expText = dictResult.result.trim();
@@ -3772,15 +3768,12 @@ function _armCloseTimer(win: Window, expiry: number) {
   (win as any).__hoverCloseTimer = win.setTimeout(() => {
     const popup = win.document.getElementById(POPUP_ID);
     if (!popup) return;
-    // 查找「+生词本」按钮（textContent 为 +/✓/✗）：跳过发音按钮
-    // （SVG 图标、textContent 为空），避免其排在第一个时误判「按钮反馈中」
-    // 导致弹窗自动关闭永远延迟 1 秒。无发音按钮时行为与原代码一致。
-    const btn = Array.from(popup.querySelectorAll("button")).find(
-      (b) => (b as HTMLButtonElement).textContent?.trim() !== "",
+    // 加号与加载态均为 SVG，不能用 textContent 判断状态；使用独立标记，
+    // 确保加载/成功/失败反馈期间不会被旧自动关闭计时器提前销毁。
+    const btn = popup.querySelector(
+      "button[data-hte-word-btn]",
     ) as HTMLButtonElement | null;
-    // If a word-button exists and is NOT in its default state, the
-    // button cycle is still in progress — re-arm instead of closing.
-    if (btn && btn.textContent !== "+") {
+    if (btn && btn.dataset.addState !== "idle") {
       // Button cycle still in progress — keep popup alive 1 more
       // second, then close regardless to prevent a runaway loop.
       (win as any).__hoverCloseTimer = win.setTimeout(() => {
@@ -4641,6 +4634,8 @@ function maybeAddWordButton(
   const doc = container.ownerDocument!;
 
   const btn = doc.createElement("button");
+  btn.dataset.hteWordBtn = "1";
+  btn.dataset.addState = "idle";
   btn.innerHTML = PLUS_ICON_SVG;
   // Circular outline button, placed to the left of word + translation.
   btn.style.cssText = [
@@ -4669,7 +4664,21 @@ function maybeAddWordButton(
   btn.addEventListener("click", async () => {
     cancelPopupAutoClose(innerWin);
     btn.innerHTML = LOADING_ICON_SVG; // 处理中：加载动画
+    btn.dataset.addState = "loading";
     btn.setAttribute("disabled", "true");
+
+    // 原文定位可能等待 PDF 页面数据；与翻译/完整词典等待并行，点击后不再把
+    // 两段耗时串行叠加。build 内部优先使用弹窗锁定快照，快速路径保持不变。
+    const annotationCtxPromise = buildAnnotationCtxFromButton(
+      innerWin,
+      btn,
+      reader,
+      range,
+      word,
+    ).catch((e) => {
+      dbg(`annotation context failed: ${String((e as any)?.message || e)}`);
+      return undefined;
+    });
 
     // 等待翻译加载完成（最多 WAIT_TRANSLATION_MS 毫秒）：
     // 若用户点击时翻译还没加载出来，等加载完成后再添加生词，
@@ -4714,13 +4723,7 @@ function maybeAddWordButton(
 
     const trResult = btn.dataset.trResult || "";
     const phon = btn.dataset.phon || "";
-    const annotationCtx = await buildAnnotationCtxFromButton(
-      innerWin,
-      btn,
-      reader,
-      range,
-      word,
-    );
+    const annotationCtx = await annotationCtxPromise;
     try {
       (globalThis as any).Zotero?.debug?.(
         `[hte-ann] hoverTranslate: building ctx, reader.itemID=${(reader as any)?.itemID}, ` +
@@ -4741,6 +4744,7 @@ function maybeAddWordButton(
     } catch (e) {
       dbg(`manual add failed: ${String((e as any)?.message || e)}`);
     }
+    btn.dataset.addState = ok ? "success" : "error";
     if (ok) {
       btn.textContent = "✓";
       btn.style.color = "#22c55e";
@@ -4753,6 +4757,7 @@ function maybeAddWordButton(
     resumePopupAutoClose(innerWin);
     setTimeout(() => {
       btn.innerHTML = PLUS_ICON_SVG;
+      btn.dataset.addState = "idle";
       btn.style.color = "var(--hte-raw, #666666)";
       btn.style.borderColor = "var(--hte-btn-border, rgba(130,130,130,0.38))";
       btn.removeAttribute("disabled");
@@ -4902,8 +4907,9 @@ export async function fetchDictResult(
     ) as string;
     if (!dictSource) return null;
 
-    // Use dictCache so preheat/mousedown-preheat also caches dict results
-    const cacheKey = `${word}|${dictSource}`;
+    // 目标语言会影响词典结果，必须参与缓存键，避免切换语言后复用旧释义。
+    const langto = getPdfTranslateTargetLang();
+    const cacheKey = `${word}|${dictSource}|${langto}`;
     const cached = dictCache.get(cacheKey);
     if (cached) return cached;
 
@@ -4917,7 +4923,7 @@ export async function fetchDictResult(
           service: dictSource,
           itemID: reader.itemID,
           langfrom: "en",
-          langto: getPdfTranslateTargetLang(),
+          langto,
         });
         // 必须同时满足 status=success 且有结果。词典服务请求可能 HTTP 成功但
         // 解析失败（如 Bing 页面无 description meta → Parse error），此时

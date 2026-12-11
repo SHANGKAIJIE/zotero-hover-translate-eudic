@@ -29,10 +29,12 @@ import KNOWN_RAW from "../data/lemma_known.json";
 //                    validate suffix stripping for out-of-vocabulary words.
 
 const lemmaMap = LEMMA_MAP as Record<string, string>;
+const hasLemmaMapping = (word: string): boolean =>
+  Object.prototype.hasOwnProperty.call(lemmaMap, word);
 
 let knownSet: Set<string> | null = null;
 function isKnown(word: string): boolean {
-  if (word in lemmaMap) return true;
+  if (hasLemmaMapping(word)) return true;
   if (!knownSet) knownSet = new Set((KNOWN_RAW as string).split(" "));
   return knownSet.has(word);
 }
@@ -167,8 +169,8 @@ export function toLemma(word: string): string {
   }
 
   // Layer 1: dictionary exact match (fastest & most reliable)
-  const dictLemma = lemmaMap[lower];
-  if (dictLemma) {
+  const dictLemma = hasLemmaMapping(lower) ? lemmaMap[lower] : undefined;
+  if (typeof dictLemma === "string" && dictLemma) {
     return preserveCase(word, dictLemma);
   }
 

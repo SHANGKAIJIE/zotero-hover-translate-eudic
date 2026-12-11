@@ -5,7 +5,13 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["build/**", ".scaffold/**", "node_modules/**", "scripts/"],
+    ignores: [
+      "build/**",
+      ".scaffold/**",
+      ".rollback/**",
+      "node_modules/**",
+      "scripts/",
+    ],
   },
   {
     extends: [eslint.configs.recommended, ...tseslint.configs.recommended],
@@ -41,6 +47,13 @@ export default tseslint.config(
         },
       ],
       "@typescript-eslint/no-non-null-assertion": "off",
+    },
+  },
+  {
+    files: ["**/*.d.ts"],
+    rules: {
+      // Ambient global declarations require var; tsc performs their type check.
+      "no-var": "off",
     },
   },
 );

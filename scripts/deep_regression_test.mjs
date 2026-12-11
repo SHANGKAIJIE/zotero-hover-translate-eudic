@@ -1071,6 +1071,88 @@ async function testMaimemoReadWriteQueue() {
   delete globalThis.Zotero;
 }
 
+async function testLemmaPrototypeKeys() {
+  const { toLemma, isInflected } = await loadTsModule(
+    "src/modules/lemmatize.ts",
+  );
+  for (const word of ["constructor", "toString", "valueOf", "__proto__"]) {
+    assert.equal(
+      toLemma(word),
+      word.toLowerCase(),
+      `${word} must not hit Object.prototype`,
+    );
+    assert.equal(isInflected(word), false);
+  }
+  assert.equal(toLemma("MODELS"), "MODEL");
+  assert.equal(toLemma("children"), "child");
+}
+
+async function testShanbayInvalidTrieInput() {
+  const { shanbayDecode } = await loadTsModule(
+    "src/modules/shanbayDecode.ts",
+  );
+  assert.equal(shanbayDecode("   "), "");
+  assert.throws(
+    () => shanbayDecode("AAAA!"),
+    /Invalid Shanbay Trie payload/,
+    "an unknown Trie character must fail instead of spinning forever",
+  );
+}
+
+async function testCompoundNonContiguousOffsets() {
+  const { locateWordOnPage } = await loadTsModule(
+    "src/locate/word-locator.ts",
+    {
+      "./page-bundle": `
+        export function contextAroundWord() { throw new Error('unused'); }
+        export function fullAnchorRect() { throw new Error('unused'); }
+        export function getClosestWord() { throw new Error('unused'); }
+        export function getPageBundle() { throw new Error('unused'); }
+        export function hasCharAtPoint() { return true; }
+        export function normalizeWord(value) { return value; }
+        export function rectsDist() { throw new Error('unused'); }
+        export function rectsForAnchors() { return []; }
+      `,
+      "./sentence-locator":
+        "export function sentenceAtPoint() { throw new Error('unused'); }",
+      "../modules/util":
+        "export function expandLigatures(value) { return value; }",
+    },
+  );
+  const text = "geometry-limited";
+  const chars = [...text].map((c, i) => ({
+    c,
+    offset: i < 8 ? 10 + i : i === 8 ? 20 : 30 + i - 9,
+  }));
+  const anchors = chars.map((ch, i) => ({
+    charIndex: ch.offset,
+    x: i * 10,
+    y: 0,
+    width: 10,
+    height: 10,
+  }));
+  const word = {
+    text,
+    startAnchor: 0,
+    endAnchor: anchors.length - 1,
+    rect: [0, 0, 160, 10],
+    wordIndex: 0,
+  };
+  const bundle = {
+    chars,
+    anchors,
+    words: [word],
+    viewBox: [0, 0, 1000, 1000],
+  };
+  const located = locateWordOnPage(bundle, "geometry", {}, {}, 25);
+  assert.equal(located?.word, "geometry");
+  assert.equal(
+    located?.chars.map((ch) => ch.c).join(""),
+    "geometry",
+    "anchor.charIndex is a source offset, not a compacted array index",
+  );
+}
+
 const tests = [
   ["FSRS initial state", testFsrsInitialState],
   ["memory transaction queue", testMemoryTransactions],
@@ -1087,6 +1169,9 @@ const tests = [
   ["async page bundle equivalence", testAsyncPageBundleEquivalence],
   ["Zotero note read/write transaction queue", testZoteroNoteReadWriteQueue],
   ["Maimemo read/write transaction queue", testMaimemoReadWriteQueue],
+  ["lemma Object.prototype keys", testLemmaPrototypeKeys],
+  ["Shanbay invalid Trie input", testShanbayInvalidTrieInput],
+  ["compound non-contiguous offsets", testCompoundNonContiguousOffsets],
 ];
 for (const [name, test] of tests) {
   await test();

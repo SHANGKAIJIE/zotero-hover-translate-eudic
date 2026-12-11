@@ -4,7 +4,7 @@
 
 [![Zotero](https://img.shields.io/badge/Zotero-7%20%7C%208%20%7C%209-blue)](https://www.zotero.org/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.12-orange)](https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases)
+[![Version](https://img.shields.io/badge/version-0.3.13-orange)](https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 
 <img width="731" height="331" alt="微信图片_20260801191142_62_119_看图王" src="https://github.com/user-attachments/assets/61c1bbaa-706a-4d03-93a6-9e964e6eaed1" />
@@ -187,7 +187,7 @@ npm start
 
 | 选项 | 说明 |
 | --- | --- |
-| 还原为单词原型 | 调用词形还原引擎（BNC 词典 + 不规则表 + 后缀规则），将变形词转为原型后上传 |
+| 还原为单词原型 | 使用内置 SPECIALIST 2026 词形表与经验证的后缀规则，将变形词转为原型后上传 |
 | 保留变形词（复数 / 过去式 等）| 直接以上下文中的词形上传，不进行词形还原 |
 
 > 此选项对欧路词典、本地生词本与 Zotero 笔记均生效；墨墨背单词（App 展示层已自动归一化为词典原型）与扇贝单词（API 自动归一化）平台下该选项不显示。
@@ -427,7 +427,7 @@ zotero-hover-translate-eudic/
 └── README.md
 ```
 
-> `lemma_dict.json` 与 `lemma_known.json` 在构建时写入安装包；运行时无需 Python、外部词典数据库或网络即可完成词形查询。`npm test` 当前为占位命令，回归测试请直接运行 `scripts/` 中对应的 Node.js 脚本。
+> `lemma_dict.json` 与 `lemma_known.json` 在构建时写入安装包；运行时无需 Python、外部词典数据库或网络即可完成词形查询。运行 `npm test` 可执行运行时回归、深度行为回归、词典首义提取和完整词形测试；运行 `npm run lint` 可单独执行 ESLint。
 
 ---
 

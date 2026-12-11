@@ -207,11 +207,15 @@ class Tree {
         continue;
       }
       let ptr = this.head;
-      while (enc[i] in ptr.children) {
+      while (i < enc.length && enc[i] in ptr.children) {
         ptr = ptr.children[enc[i]];
         i++;
       }
-      dec += ptr.getChar();
+      const decodedChar = ptr.getChar();
+      if (decodedChar === ".") {
+        throw new Error("Invalid Shanbay Trie payload");
+      }
+      dec += decodedChar;
     }
     return dec;
   }
@@ -250,8 +254,8 @@ function base64Decode(str: string): string {
 /* ---- Public API ---- */
 
 export function shanbayDecode(enc: string): string {
-  if (!enc || enc.length < 4) return "";
   enc = enc.trim();
+  if (!enc || enc.length < 4) return "";
   if (!checkVersion(enc)) return "";
   const tree = new Tree();
   tree.init(enc.substring(0, 4));

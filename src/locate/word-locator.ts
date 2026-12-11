@@ -453,6 +453,18 @@ export function locateWordOnPage(
   return null;
 }
 
+function charAtOffset(bundle: PageBundle, offset: number) {
+  let lo = 0;
+  let hi = bundle.chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (bundle.chars[mid].offset < offset) lo = mid + 1;
+    else hi = mid;
+  }
+  const ch = bundle.chars[lo];
+  return ch?.offset === offset ? ch : undefined;
+}
+
 /** 构造对外 LocatedWord。
  *  px 可用且候选词为复合词（含分隔符）时，按鼠标 X 位置拆分到所属段
  *  （"geometry-limited" 指向 geometry 段 → 只高亮 geometry）——
@@ -513,7 +525,7 @@ function pickSegment(
   for (let i = word.startAnchor; i <= word.endAnchor; i++) {
     const anchor = anchors[i];
     if (!anchor) break;
-    const ch = bundle.chars[anchor.charIndex];
+    const ch = charAtOffset(bundle, anchor.charIndex);
     const c = ch?.c ?? "";
     if (/[A-Za-z0-9\u00C0-\u024F\uFB00-\uFB06]/.test(c)) {
       current.push({ index: i, char: c });

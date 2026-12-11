@@ -818,8 +818,12 @@ async function testAddWordCtxStaleSnapshotGuard() {
   assert.equal(parts.length, 4, "one definition + two call sites");
   assert.equal(
     (source.match(/await buildAnnotationCtxFromButton\(/g) || []).length,
-    2,
-    "both add-word paths must wait for the shared source/annotation location",
+    1,
+    "the automatic path directly awaits the shared source/annotation location",
+  );
+  assert.ok(
+    source.includes("const annotationCtx = await annotationCtxPromise;"),
+    "the manual path starts locating early and awaits it before saving",
   );
   for (const part of parts.slice(1)) {
     const head = part.slice(0, part.indexOf(")"));
@@ -1200,6 +1204,56 @@ async function testSelectionPopupSingleQuery() {
   );
 }
 
+async function testHotPathOptimizationContracts() {
+  const source = await readFile(
+    path.join(root, "src/modules/hoverTranslate.ts"),
+    "utf8",
+  );
+  const pointStart = source.indexOf("function getWordAtPoint(");
+  const pointEnd = source.indexOf("/* ----------------------------- highlight", pointStart);
+  const pointBody = source.slice(pointStart, pointEnd);
+  assert.ok(
+    pointBody.indexOf("const directText =") <
+      pointBody.indexOf("const layers = doc.querySelectorAll"),
+    "ordinary text must hit before annotation-layer DOM/style work",
+  );
+  assert.ok(pointBody.includes("if (!directText) {"));
+
+  const translateStart = source.indexOf("async function doTranslate(");
+  const translateEnd = source.indexOf("function maybeAddWordButton(", translateStart);
+  const translateBody = source.slice(translateStart, translateEnd);
+  assert.ok(
+    translateBody.indexOf("const wordbookDictPromise =") <
+      translateBody.indexOf("tr = await"),
+    "the full dictionary request must start before awaiting the short translation",
+  );
+  assert.ok(translateBody.includes("await wordbookDictPromise"));
+
+  const clickStart = source.indexOf('btn.addEventListener("click", async () => {', translateStart);
+  const clickEnd = source.indexOf("function maybeAddPronunciationButton(", clickStart);
+  const clickBody = source.slice(clickStart, clickEnd);
+  assert.ok(
+    clickBody.indexOf("const annotationCtxPromise =") <
+      clickBody.indexOf("const pending = (btn as any)._trPromise"),
+    "source locating must overlap translation waits after a click",
+  );
+  assert.ok(clickBody.includes("btn.dataset.addState = \"loading\""));
+  assert.ok(source.includes('popup.querySelector(\n      "button[data-hte-word-btn]"'));
+  assert.ok(source.includes('const cacheKey = `${word}|${dictSource}|${langto}`'));
+
+  const annotation = await readFile(
+    path.join(root, "src/modules/annotationSync.ts"),
+    "utf8",
+  );
+  const tagStart = annotation.indexOf("async function addTagToAnnotation(");
+  const tagBody = annotation.slice(tagStart);
+  assert.ok(tagBody.includes("void (async () => {"));
+  assert.ok(
+    tagBody.indexOf("await apply();") < tagBody.indexOf("void (async () => {"),
+    "the immediate tag save must finish before the background recheck starts",
+  );
+}
+
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
@@ -1228,6 +1282,7 @@ const tests = [
     "annotation C-channel rects for both mark types",
     testAnnotationCChannelRectsForBothMarkTypes,
   ],
+  ["hot-path optimization contracts", testHotPathOptimizationContracts],
 ];
 for (const [name, test] of tests) {
   await test();

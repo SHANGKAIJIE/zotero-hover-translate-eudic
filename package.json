@@ -23,10 +23,11 @@
   "scripts": {
     "start": "zotero-plugin serve",
     "build": "zotero-plugin build && tsc --noEmit",
+    "lint": "eslint .",
     "lint:check": "prettier --check . && eslint .",
     "lint:fix": "prettier --write . && eslint . --fix",
     "release": "zotero-plugin release",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node scripts/runtime_regression_test.mjs && node scripts/deep_regression_test.mjs && node scripts/dict_extract_test.js && node scripts/lemma_probe.mjs --file scripts/lemma_testcases.txt --check",
     "update-deps": "npm update --save"
   },
   "dependencies": {

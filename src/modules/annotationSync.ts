@@ -890,13 +890,16 @@ async function addTagToAnnotation(
   };
   try {
     await apply();
-    // 延迟修正：第三方插件/自动标签可能在创建通知后异步附加标签
-    try {
-      await (Zotero.Promise?.delay ? Zotero.Promise.delay(1500) : new Promise((r) => setTimeout(r, 1500)));
+    // 延迟复核只用于抵御第三方异步打标，不应阻塞“加入生词本”的成功反馈。
+    // 首次标签已保存后再返回；复核在后台完成并自行记录错误。
+    void (async () => {
+      await (Zotero.Promise?.delay
+        ? Zotero.Promise.delay(1500)
+        : new Promise((r) => setTimeout(r, 1500)));
       await apply();
-    } catch (e) {
+    })().catch((e) => {
       annLog(`addTagToAnnotation refix error: ${dumpErr(e)}`);
-    }
+    });
   } catch (e) {
     annLog(`addTagToAnnotation error: ${dumpErr(e)}`);
   }
