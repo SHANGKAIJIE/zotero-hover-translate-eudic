@@ -51,6 +51,7 @@ import {
 import {
   getWordsFromNote,
   deleteWordFromNote,
+  deleteWordsFromNote,
   updateWordInNote,
   getNoteTitle,
   openSourceLink,
@@ -117,12 +118,13 @@ function getSortedIndices(words: { word: string }[], mode: PanelSortMode): numbe
       return indices;
     case "reverse":
       return indices.slice().reverse();
-    case "alpha":
-      return indices.slice().sort((a, b) => {
-        const wa = (words[a].word || "").toLowerCase();
-        const wb = (words[b].word || "").toLowerCase();
-        return wa.localeCompare(wb);
-      });
+    case "alpha": {
+      // 排序比较可能执行 O(n log n) 次；小写键只预计算一次，避免比较器中重复处理。
+      const sortKeys = words.map((w) => (w.word || "").toLowerCase());
+      return indices.slice().sort((a, b) =>
+        sortKeys[a].localeCompare(sortKeys[b]) || a - b,
+      );
+    }
     default:
       return indices.slice().reverse();
   }
@@ -294,24 +296,15 @@ function detectDark(): boolean {
 }
 
 /**
- * 刷新所有窗口（主窗口 + PDF reader）的所有面板——三层保障：
+ * 刷新所有窗口中的已注册面板。
  *
- * 1. Zotero 原生 Notifier（wordtranslator 同款）：
- *    Notifier.trigger("refresh","itempane") → 所有窗口 ItemDetails.notify
- *    → renderCustomSections() + render()。面板处于 hidden 状态时，
- *    refresh 回调只设 pending，Notifier 让 ItemDetails.render() 检查
- *    pending 并在面板恢复可见时渲染。
- * 2. refresh 回调（entry.refresh()）：Zotero _handleRefresh → _forceRenderAll，
- *    _resetRenderedFlags 绕过 _isAlreadyRendered 缓存强制重渲染（面板可见时
- *    立即生效）。
- * 3. 直接重渲染（entry.rerender()）：绕过 Zotero 的 hidden/pending/缓存
- *    拦截，直接调 renderPanel 重绘面板 DOM——任何状态下都能刷新。
- *
- * 单靠 refresh 回调在"面板 hidden"或"跨窗口"场景可能失效（模块级 Map 隔离
- * 或 _forceRenderAll 跳过渲染），三层组合覆盖所有场景。
+ * 每个 section 只走 entry.rerender() 一条通道，直接重建面板内容；不再同时触发
+ * Notifier、refresh 和 rerender，避免同一次数据变更重复读盘与重建 DOM 2–3 次。
+ * 跨窗口注册表挂载在 Zotero 全局，任一窗口修改数据都能覆盖其余窗口。
  */
-// 性能（v0.3.8）：连续快速加词时合并面板刷新，避免每个词都触发三层全量重绘
-// （Notifier refresh + refresh 回调 + rerender）。250ms 内多次调用只执行一次。
+// 连续快速加词时合并全量重绘。40ms 足以合并同一轮操作，同时避免旧版 250ms
+// 给单次加词带来明显的“已点击但卡片未出现”等待。
+const PANEL_REFRESH_DEBOUNCE_MS = 40;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 function refreshAllPanelsImpl(): void {
   // 每个 section 只走一条直接重渲染通道。旧实现同时触发 Notifier、refresh
@@ -335,7 +328,7 @@ function refreshAllPanels(): void {
     try {
       refreshAllPanelsImpl();
     } catch { /* ignore */ }
-  }, 250);
+  }, PANEL_REFRESH_DEBOUNCE_MS);
 }
 
 /** 导出：加词 / 编辑 / 删除等数据变更后，刷新所有窗口（主窗口 + PDF reader）的面板。 */
@@ -436,15 +429,6 @@ function el(doc: Document, tag: string, attrs?: Record<string, string>, children
   return e;
 }
 
-function escapeHtml(s: unknown): string {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
 /* ------------------------------------------------------------------ */
 /*  Data access                                                        */
 /* ------------------------------------------------------------------ */
@@ -468,11 +452,30 @@ function supportedPlatform(): "local" | "zotero" | null {
   return null;
 }
 
-/** 解析词条 src 链接 → 来源附件 itemID（失败返回 0）。 */
+/** 来源链接是持久化数据，itemID 不会变化；缓存成功解析，避免每次刷新逐词查库。 */
+const SRC_ITEM_CACHE_LIMIT = 1024;
+const srcItemCache = new Map<string, number>();
+
+/** 解析词条 src 链接 → 来源附件 itemID（失败返回 0，失败结果不永久缓存）。 */
 function resolveSrcItemID(src: string): number {
+  if (!src) return 0;
+  const cached = srcItemCache.get(src);
+  if (cached) {
+    // LRU touch：常用来源保留，冷来源在有界缓存满后淘汰。
+    srcItemCache.delete(src);
+    srcItemCache.set(src, cached);
+    return cached;
+  }
   try {
-    const parsed = parseSourceLink(src);
-    return parsed?.itemID || 0;
+    const itemID = parseSourceLink(src)?.itemID || 0;
+    if (itemID > 0) {
+      srcItemCache.set(src, itemID);
+      if (srcItemCache.size > SRC_ITEM_CACHE_LIMIT) {
+        const oldest = srcItemCache.keys().next().value;
+        if (oldest !== undefined) srcItemCache.delete(oldest);
+      }
+    }
+    return itemID;
   } catch {
     return 0;
   }
@@ -1251,6 +1254,10 @@ function openEditTermDialog(
       exp: expInput.value.trim(),
     };
     if (!patch.term) return;
+    if (patch.term === w.word && patch.abbr === (w.abbr || "") && patch.exp === w.exp) {
+      overlay.remove();
+      return;
+    }
     saving = true;
     saveBtn.setAttribute("disabled", "true");
     cancelBtn.setAttribute("disabled", "true");
@@ -1406,6 +1413,10 @@ function openEditDialog(
       exp: expInput.value.trim(),
     };
     if (!patch.word) return;
+    if (patch.word === w.word && patch.phon === w.phon && patch.exp === w.exp) {
+      overlay.remove();
+      return;
+    }
     saving = true;
     saveBtn.setAttribute("disabled", "true");
     cancelBtn.setAttribute("disabled", "true");
@@ -1491,118 +1502,6 @@ function confirmDelete(
   });
 }
 
-function confirmClear(
-  doc: Document,
-  body: HTMLElement,
-  itemID: number,
-  platform: "local" | "zotero" | null,
-  mode: "wordbook" | "terminology" = "wordbook",
-): void {
-  if (!platform) return;
-  const scope = getPref("panelWordScope") === "current" ? "current" : "all";
-  const title = mode === "terminology" ? "清空术语库" : getString("hte-panel-clear-title");
-  const msg = mode === "terminology"
-    ? "确定清空当前条目的全部术语吗？此操作不可撤销。"
-    : getString("hte-panel-clear-msg");
-  showConfirm(doc, body, title, msg, async () => {
-    if (mode === "terminology") {
-      // 术语库清空：按平台遍历删除（local 按索引倒序，zotero 按 term）
-      const deletedTerms: string[] = [];
-      try {
-        const { getTerminologyTerms, deleteTerminologyEntry } = await import("./terminology");
-        const { platform: termPlatform, terms } = await getTerminologyTerms();
-        const targets =
-          scope === "current"
-            ? terms.filter((t) => srcBelongsToItem(resolveSrcItemID(t.src), itemID))
-            : terms;
-        if (termPlatform === "local") {
-          // 本地术语表：先在全量快照中收集所有匹配目标的行索引，
-          // 再按索引**倒序**删除 —— 删除靠后的行不会影响靠前行索引，
-          // 避免顺序删除时索引错位导致残留（修复「清空后术语卡片有残留」）。
-          const all = await (await import("./terminology")).getTerms();
-          const idxs = all
-            .map((r, i) => ({ r, i }))
-            .filter(({ r }) =>
-              targets.some(
-                (t) => t.term.toLowerCase() === r.term.toLowerCase() && t.src === r.src,
-              ),
-            )
-            .map(({ i }) => i)
-            .sort((a, b) => b - a); // 倒序
-          for (const idx of idxs) {
-            if (!(await deleteTerminologyEntry("local", idx, all[idx].term))) {
-              throw new Error(`删除术语失败：${all[idx].term}`);
-            }
-            deletedTerms.push(all[idx].term);
-          }
-        } else {
-          for (const t of targets) {
-            if (!(await deleteTerminologyEntry("zotero", -1, t.term))) {
-              throw new Error(`删除术语失败：${t.term}`);
-            }
-            deletedTerms.push(t.term);
-          }
-        }
-      } catch (e) {
-        throw new Error(`清空术语失败：${String((e as any)?.message || e)}`);
-      }
-      // 术语注释同步：勾选「加入术语库时同步添加到注释」时,同步删除每个
-      // 被清空术语对应的注释(带术语 tag,容错不抛错)。
-      try {
-        if (getPref("enableTerminologyAnnotationSync")) {
-          const termTag = (getPref("terminologyTagName") as string) || "术语";
-          for (const term of deletedTerms) {
-            await deleteAnnotationsForWord(term, termTag);
-          }
-        }
-      } catch { /* ignore */ }
-      refreshAllPanels();
-      return;
-    }
-    const { words } = await loadWords();
-    // 「当前条目」视图：只清空属于当前条目的词条；「所有条目」视图清空全部
-    const targets =
-      scope === "current"
-        ? words.filter((w) => srcBelongsToItem(w.srcItemID, itemID))
-        : words;
-    if (platform === "local") {
-      // 本地 CSV 无条目概念，仅按 src 归属过滤后逐条删除（需按单词匹配行索引）
-      const rows = await getLocalWords();
-      const indexes = targets
-        .map((w) => rows.findIndex(
-          (r) => r.word.toLowerCase() === w.word.toLowerCase() && r.src === w.src,
-        ))
-        .filter((idx) => idx >= 0);
-      if (indexes.length && !(await deleteLocalWordsByIndexes(indexes))) {
-        throw new Error("本地生词批量删除失败");
-      }
-    } else {
-      for (const w of targets) {
-        if (!(await deleteWordFromNote(getNoteTitle(), w.word))) {
-          throw new Error(`删除生词失败：${w.word}`);
-        }
-      }
-    }
-    // 同步清理背诵记忆（FSRS 状态一并删除，避免重新添加时恢复旧记忆）
-    try {
-      const { forgetWord } = await import("./reciteMemory");
-      for (const w of targets) {
-        await forgetWord(w.word);
-      }
-    } catch { /* ignore */ }
-    // 同步删除注释：关闭同步开关时不再删除用户已有标注。
-    try {
-      if (getPref("enableAnnotationSync")) {
-        for (const w of targets) {
-          await deleteAnnotationsForWord(w.word);
-        }
-      }
-    } catch { /* ignore */ }
-    // 刷新所有面板（主窗口 + PDF reader 侧），避免一侧不同步
-    refreshAllPanels();
-  });
-}
-
 /** 批量删除勾选的卡片（生词本/术语通用）。删除完成后退出批量模式并刷新。 */
 async function batchDeleteSelected(
   itemID: number,
@@ -1612,35 +1511,13 @@ async function batchDeleteSelected(
 ): Promise<void> {
   if (targets.length === 0) return;
   if (mode === "terminology") {
-    // 术语库：与 confirmClear 同思路——local 平台按全量快照匹配行索引后倒序删除
-    try {
-      const { getTerminologyTerms, deleteTerminologyEntry } = await import("./terminology");
-      const { platform: termPlatform } = await getTerminologyTerms();
-      if (termPlatform === "local") {
-        const all = await (await import("./terminology")).getTerms();
-        const idxs = all
-          .map((r, i) => ({ r, i }))
-          .filter(({ r }) =>
-            targets.some(
-              (t) => t.word.toLowerCase() === r.term.toLowerCase() && t.src === r.src,
-            ),
-          )
-          .map(({ i }) => i)
-          .sort((a, b) => b - a); // 倒序，避免索引错位
-        for (const idx of idxs) {
-          if (!(await deleteTerminologyEntry("local", idx, all[idx].term))) {
-            throw new Error(`删除术语失败：${all[idx].term}`);
-          }
-        }
-      } else {
-        for (const t of targets) {
-          if (!(await deleteTerminologyEntry("zotero", -1, t.word))) {
-            throw new Error(`删除术语失败：${t.word}`);
-          }
-        }
-      }
-    } catch (e) {
-      throw new Error(`批量删除术语失败：${String((e as any)?.message || e)}`);
+    // 本地 CSV / Zotero 笔记都在数据层一次合并写入，避免逐条整表重写。
+    const { deleteTerminologyEntries } = await import("./terminology");
+    if (!(await deleteTerminologyEntries(
+      platform,
+      targets.map((target) => ({ term: target.word, src: target.src })),
+    ))) {
+      throw new Error("批量删除术语失败：目标不存在或写入失败");
     }
     // 术语注释同步删除（容错不抛错）
     try {
@@ -1663,18 +1540,14 @@ async function batchDeleteSelected(
         throw new Error("本地生词批量删除失败");
       }
     } else {
-      for (const w of targets) {
-        if (!(await deleteWordFromNote(getNoteTitle(), w.word))) {
-          throw new Error(`删除生词失败：${w.word}`);
-        }
+      if (!(await deleteWordsFromNote(getNoteTitle(), targets.map((w) => w.word)))) {
+        throw new Error("Zotero 笔记生词批量删除失败");
       }
     }
     // 同步清理背诵记忆（FSRS 状态一并删除，避免重新添加时恢复旧记忆）
     try {
-      const { forgetWord } = await import("./reciteMemory");
-      for (const w of targets) {
-        await forgetWord(w.word);
-      }
+      const { forgetWords } = await import("./reciteMemory");
+      await forgetWords(targets.map((w) => w.word));
     } catch { /* ignore */ }
     // 同步删除对应注释：关闭同步开关时保持 Zotero 标注不变。
     try {
@@ -1885,6 +1758,11 @@ export function unregisterWordbookPanel(): void {
       _termObserver = null;
     }
   } catch { /* ignore */ }
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+  }
+  srcItemCache.clear();
   getPanelEntries().clear();
 }
 

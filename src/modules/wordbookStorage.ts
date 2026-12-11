@@ -13,17 +13,19 @@ import { getPref } from "../utils/prefs";
 
 export function hasWordbookStorage(): boolean {
   const platform = getPref("wordbookPlatform") as string;
+  const hasToken = (key: "maimemoToken" | "shanbayToken" | "eudicToken") =>
+    !!String(getPref(key) || "").trim();
   switch (platform) {
     case "maimemo":
-      return !!getPref("maimemoToken");
+      return hasToken("maimemoToken");
     case "shanbay":
-      return !!getPref("shanbayToken");
+      return hasToken("shanbayToken");
     case "local":
     case "zotero":
       // Local CSV / Zotero-note wordbook: no token required.
       return true;
     default:
       // eudic (and any unknown platform) needs the Eudic API token.
-      return !!getPref("eudicToken");
+      return hasToken("eudicToken");
   }
 }

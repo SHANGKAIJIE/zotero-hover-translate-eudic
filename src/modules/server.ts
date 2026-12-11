@@ -49,8 +49,13 @@ class ShanbayTokenEndpoint {
       body = data;
     }
     const token = body?.auth_token;
-    if (token) {
-      setPref("shanbayToken", token);
+    if (typeof token === "string" && token.trim()) {
+      try {
+        setPref("shanbayToken", token.trim());
+      } catch {
+        sendResponse(500, "application/json", JSON.stringify({ status: "error", message: "failed to save token" }));
+        return;
+      }
       sendResponse(200, "application/json", JSON.stringify({ status: "ok" }));
     } else {
       sendResponse(400, "application/json", JSON.stringify({ status: "error", message: "missing auth_token" }));
@@ -88,8 +93,13 @@ class MaimemoTokenEndpoint {
       body = data;
     }
     const token = body?.auth_token;
-    if (token) {
-      setPref("maimemoToken", token);
+    if (typeof token === "string" && token.trim()) {
+      try {
+        setPref("maimemoToken", token.trim());
+      } catch {
+        sendResponse(500, "application/json", JSON.stringify({ status: "error", message: "failed to save token" }));
+        return;
+      }
       sendResponse(200, "application/json", JSON.stringify({ status: "ok" }));
     } else {
       sendResponse(400, "application/json", JSON.stringify({ status: "error", message: "missing auth_token" }));

@@ -32,18 +32,6 @@ let registered = false;
 let listener: ((event: any) => void) | null = null;
 let prefObserverSymbols: symbol[] = [];
 
-function submitWordQuietly(
-  ...args: Parameters<typeof addWordToEudicUnified>
-): void {
-  void addWordToEudicUnified(...args).catch((e: unknown) => {
-    try {
-      Zotero.debug(`[selection] background add failed: ${String(e)}`);
-    } catch {
-      /* ignore */
-    }
-  });
-}
-
 export function registerSelectionButton() {
   if (prefObserverSymbols.length === 0) {
     // 两个偏好统一走同一封装，并保存句柄供卸载；直接混用 Zotero.Prefs
@@ -148,6 +136,31 @@ function onRenderTextSelectionPopup(event: any) {
   const showTermBtn = termEnabled && selectedText.length >= 2;
 
   if (!showWordBtn && !showTermBtn) return;
+
+  // 同一 selection popup 的自动/手动路径共享提交，避免重复加词；失败允许重试。
+  let wordSubmission: Promise<boolean> | null = null;
+  const submitWord = (
+    args: Parameters<typeof addWordToEudicUnified>,
+  ): Promise<boolean> => {
+    if (!wordSubmission) {
+      const operation = addWordToEudicUnified(...args).catch((e: unknown) => {
+        try { Zotero.debug(`[selection] add failed: ${String(e)}`); } catch { /* ignore */ }
+        return false;
+      });
+      wordSubmission = operation;
+      void operation.then((ok) => {
+        if (!ok && wordSubmission === operation) wordSubmission = null;
+      });
+    }
+    return wordSubmission;
+  };
+  const submitWordQuietly = (
+    ...args: Parameters<typeof addWordToEudicUnified>
+  ): void => {
+    // 监听注销或存储关闭后，不再执行已排队的后台自动添加。
+    if (!registered || !getPref("enableEudicSync") || !hasWordbookStorage()) return;
+    void submitWord(args);
+  };
 
   // 同一行容器：+生词本（左）+ +术语库（右）
   const row = doc.createElement("div");
@@ -287,13 +300,13 @@ function onRenderTextSelectionPopup(event: any) {
       }
       let ok = false;
       try {
-        ok = await addWordToEudicUnified(
+        ok = await submitWord([
           selectedText,
           trResult,
           phon,
           annotationCtx,
           contextLine,
-        );
+        ]);
       } catch (e) {
         try {
           Zotero.debug(`[selection] add word failed: ${String(e)}`);
@@ -437,7 +450,7 @@ function onRenderTextSelectionPopup(event: any) {
 
   // Auto-add mode: add immediately after the popup is shown.
   // Use retry to wait for pdf-translate's async textarea population.
-  if (getPref("addWordMode") === "auto") {
+  if (showWordBtn && getPref("addWordMode") === "auto") {
     // Capture context_line once (readers don't change between retries)
     const contextLine = findContextFromReaders(
       selectedText,
@@ -835,6 +848,11 @@ async function openAddTermDialog(
   const saveBtn = elx("button");
   let saving = false;
   let settled = false;
+  let resolveFn: (v: boolean) => void = () => {};
+  const resolve = (v: boolean) => resolveFn(v);
+  const promise = new Promise<boolean>((r) => {
+    resolveFn = r;
+  });
   const finish = (value: boolean) => {
     if (settled) return;
     settled = true;
@@ -935,15 +953,19 @@ async function openAddTermDialog(
       /* ignore */
     }
   }
-  termInput.focus();
+  const mounted = !!(
+    overlay.isConnected ||
+    mdoc.documentElement?.contains?.(overlay) ||
+    mdoc.body?.contains?.(overlay)
+  );
+  if (!mounted) {
+    finish(false);
+    return promise;
+  }
+  try { termInput.focus(); } catch { /* ignore */ }
   // 注意：不要调用 termInput.select() —— 会让预填的术语内容自动全选，
   // 用户只需光标定位即可直接编辑（需求：不要自动选中）。
 
   // 等待保存/取消决定
-  let resolveFn: (v: boolean) => void = () => {};
-  const resolve = (v: boolean) => resolveFn(v);
-  const promise = new Promise<boolean>((r) => {
-    resolveFn = r;
-  });
   return promise;
 }

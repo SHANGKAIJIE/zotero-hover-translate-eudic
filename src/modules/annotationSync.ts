@@ -728,6 +728,10 @@ function viewportRectsToPdfRects(
     const pageRect = pageEl.getBoundingClientRect();
     annLog(`viewportRectsToPdfRects: pageRect=${dump({l: pageRect.left, t: pageRect.top, w: pageRect.width, h: pageRect.height})}`);
 
+    const convertToPdfPoint =
+      typeof viewport.convertToPdfPoint === "function"
+        ? viewport.convertToPdfPoint.bind(viewport)
+        : viewport.convertToPDFPoint.bind(viewport);
     const pdfRects: PdfRect[] = [];
     for (const r of viewportRects) {
       if (r.width === 0 || r.height === 0) continue;
@@ -736,8 +740,8 @@ function viewportRectsToPdfRects(
       const vy1 = r.top - pageRect.top;
       const vx2 = vx1 + r.width;
       const vy2 = vy1 + r.height;
-      const [px1, py1] = viewport.convertToPdfPoint(vx1, vy1);
-      const [px2, py2] = viewport.convertToPdfPoint(vx2, vy2);
+      const [px1, py1] = convertToPdfPoint(vx1, vy1);
+      const [px2, py2] = convertToPdfPoint(vx2, vy2);
       pdfRects.push([
         Math.min(px1, px2),
         Math.min(py1, py2),

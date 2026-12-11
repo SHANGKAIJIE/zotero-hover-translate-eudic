@@ -10,6 +10,14 @@ export interface SentenceSpan {
 }
 
 const DIVIDERS = new Set([".", "?", "!", "。", "？", "！"]);
+const CLOSERS = new Set([")", "]", "}", "'", '"', "”", "’", "»", "›"]);
+
+/** 连续句末标点与闭引号/括号属于同一句；返回句末后一位，未遇边界返回 -1。 */
+function dividerEnd(text: string, index: number): number {
+  let end = index + 1;
+  while (end < text.length && (DIVIDERS.has(text[end]) || CLOSERS.has(text[end]))) end++;
+  return end === text.length || isWhitespace(text[end]) ? end : -1;
+}
 
 const ABBREVIATIONS = new Set<string>([
   "a.m.", "p.m.", "vol.", "inc.", "jr.", "dr.", "tex.", "co.",
@@ -31,9 +39,10 @@ function endsWithAbbreviation(
   dotIndex: number,
   exceptions?: Set<string>,
 ): boolean {
-  const chunk = text.slice(0, dotIndex + 1);
-  const tokens = chunk.split(/\s+/);
-  const last = tokens[tokens.length - 1]?.toLowerCase();
+  // 只扫描当前 token 与前一个 token，避免每个句号都切分整段前缀。
+  let tokenStart = dotIndex;
+  while (tokenStart > 0 && !isWhitespace(text[tokenStart - 1])) tokenStart--;
+  const last = text.slice(tokenStart, dotIndex + 1).toLowerCase();
   if (!last) return false;
 
   // Strip leading punctuation so "(Fig." matches "fig." in ABBREVIATIONS.
@@ -44,8 +53,12 @@ function endsWithAbbreviation(
 
   // PDF text extraction often places the period as a separate token with
   // whitespace between the word and the dot (e.g. "Fig . 1").
-  if (tokens.length >= 2) {
-    const prev = tokens[tokens.length - 2]!.toLowerCase();
+  let prevEnd = tokenStart;
+  while (prevEnd > 0 && isWhitespace(text[prevEnd - 1])) prevEnd--;
+  if (prevEnd > 0) {
+    let prevStart = prevEnd;
+    while (prevStart > 0 && !isWhitespace(text[prevStart - 1])) prevStart--;
+    const prev = text.slice(prevStart, prevEnd).toLowerCase();
     const combined = prev + ".";
     if (ABBREVIATIONS.has(combined)) return true;
     const prevClean = prev.replace(/^[^a-z0-9]+/, "").replace(/\.+$/, "");
@@ -77,6 +90,8 @@ function isAcronymPeriod(text: string, dotIndex: number): boolean {
   while (start > 0 && !isWhitespace(text[start - 1]!)) start--;
   let end = dotIndex + 1;
   while (end < text.length && !isWhitespace(text[end]!)) end++;
+  while (start < end && CLOSERS.has(text[start]!)) start++;
+  while (end > start && CLOSERS.has(text[end - 1]!)) end--;
   const token = text.slice(start, end);
   const segments = token.split(".").filter(Boolean);
   if (segments.length < 2) return false;
@@ -97,21 +112,23 @@ export function splitSentences(
     const ch = text[i]!;
     if (!DIVIDERS.has(ch)) continue;
 
+    const end = dividerEnd(text, i);
+    if (end < 0) continue;
+
     if (ch === ".") {
-      const next = text[i + 1];
-      if (next !== undefined && !isWhitespace(next)) continue;
       if (endsWithAbbreviation(text, i, exceptions)) continue;
-      if (isAcronymPeriod(text, i) && !startsLikelyNextSentence(text, i + 1))
+      if (isAcronymPeriod(text, i) && !startsLikelyNextSentence(text, end))
         continue;
       if (isGenusAbbreviation(text, i)) continue;
     }
 
-    const slice = text.slice(cursor, i + 1).trim();
+    const slice = text.slice(cursor, end).trim();
     if (slice) {
-      const start = skipLeadingWhitespace(text, cursor, i + 1);
+      const start = skipLeadingWhitespace(text, cursor, end);
       out.push({ text: slice, start, end: start + slice.length });
     }
-    cursor = i + 1;
+    cursor = end;
+    i = end - 1;
   }
   const tail = text.slice(cursor).trim();
   if (tail) {

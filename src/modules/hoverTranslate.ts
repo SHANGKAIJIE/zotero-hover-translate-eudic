@@ -112,6 +112,9 @@ const attached: Map<
 // 集合，2s 轮询会在 await 期间重入，同一 reader 并发跑两个 attach → 同一
 // 窗口装 2 份 keydown 监听（发音快捷键双播根因之一）。入口占位、完成清除。
 const attaching = new Set<object>();
+// Reader 在异步 attach 尚未完成时也可能被关闭；记录这类实例，防止等待
+// 结束后把监听器重新挂到已销毁的窗口上。
+const closedReaders = new WeakSet<object>();
 
 // v0.4.x P4:插件已禁用标志——进行中的 attach 完成后不再记录 attached
 // （防 cleanupAll 之后残留监听引用）。
@@ -124,13 +127,53 @@ const translateCache: Map<
   Promise<{ ok: boolean; result: string; error?: string; task?: any }>
 > = new Map();
 
-// Dict result cache (for dict engine mode, keyed by word|dictSource)
+// Dict result cache (for dict engine mode, keyed by word|dictSource|langto)
 type DictResult = {
   result: string;
   audio: { text: string; url: string }[];
   service: string;
 };
 const dictCache: Map<string, Promise<DictResult | null>> = new Map();
+
+// 长时间阅读会接触大量不同单词；缓存必须有上限，否则 Promise 的完整响应、
+// 音标和音频字段会一直驻留。LRU 保留最近使用的词条，同时继续合并并发请求。
+const LOOKUP_CACHE_LIMIT = 256;
+
+function readLookupCache<T>(
+  cache: Map<string, Promise<T>>,
+  key: string,
+): Promise<T> | undefined {
+  const cached = cache.get(key);
+  if (cached) {
+    // Map#set 不会刷新已有 key 的插入顺序，先删后写才是 LRU touch。
+    cache.delete(key);
+    cache.set(key, cached);
+  }
+  return cached;
+}
+
+function writeLookupCache<T>(
+  cache: Map<string, Promise<T>>,
+  key: string,
+  promise: Promise<T>,
+): void {
+  cache.delete(key);
+  cache.set(key, promise);
+  while (cache.size > LOOKUP_CACHE_LIMIT) {
+    const oldest = cache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+function deleteLookupCacheIfCurrent<T>(
+  cache: Map<string, Promise<T>>,
+  key: string,
+  promise: Promise<T>,
+): void {
+  // 被淘汰的旧请求失败后，不能误删同 key 的新一轮重试。
+  if (cache.get(key) === promise) cache.delete(key);
+}
 
 function makeCacheKey(
   word: string,
@@ -388,7 +431,52 @@ export function onTabNotify(
   extraData: { [key: string]: any },
 ) {
   if (type !== "tab") return;
+  if (event === "close") {
+    const closedTabs = new Set(ids.map((id) => String(id)));
+    for (const reader of attaching) {
+      const r = reader as any;
+      const tabID = r.tabID ?? r._tabID;
+      if (tabID != null && closedTabs.has(String(tabID))) {
+        closedReaders.add(reader);
+      }
+    }
+    // close 通知到达时 Reader 可能已从 Zotero.Reader 列表移除，因此优先
+    // 直接核对已附加实例的 tabID，再用 getByTabID 兼容旧版本。
+    for (const [reader, info] of [...attached]) {
+      const r = reader as any;
+      const tabID = r.tabID ?? r._tabID;
+      if (tabID != null && closedTabs.has(String(tabID))) {
+        closedReaders.add(reader);
+        try {
+          info.cleanup();
+        } catch {
+          /* ignore detached reader */
+        }
+        attached.delete(reader);
+        attaching.delete(reader);
+      }
+    }
+    for (const id of ids) {
+      const reader = getReaderByTabID(id);
+      if (!reader) continue;
+      closedReaders.add(reader);
+      const info = attached.get(reader);
+      if (!info) continue;
+      try {
+        info.cleanup();
+      } catch {
+        /* ignore detached reader */
+      }
+      attached.delete(reader);
+      attaching.delete(reader);
+    }
+    return;
+  }
   if (event !== "select" && event !== "add") return;
+  for (const id of ids) {
+    const reader = getReaderByTabID(id);
+    if (reader) closedReaders.delete(reader);
+  }
   // Immediate attempt (the poll will also catch it as a fallback).
   attachToAllReaders();
 }
@@ -413,12 +501,15 @@ export function cleanupAll() {
     }
   }
   attached.clear();
+  translateCache.clear();
+  dictCache.clear();
 }
 
 /* ----------------------------- attach logic ----------------------------- */
 
 async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
   const r = reader as any;
+  if (disposed || closedReaders.has(reader)) return;
   if (r._initPromise) {
     try {
       await r._initPromise;
@@ -426,6 +517,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
       /* ignore */
     }
   }
+  if (disposed || closedReaders.has(reader)) return;
   // Wait for the inner window + document body to be ready.
   const innerWin = await waitFor<Window>(
     () => {
@@ -436,6 +528,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     200,
   );
 
+  if (disposed || closedReaders.has(reader)) return;
   // Collect the reader inner window AND any nested iframes (pdf.js viewer
   // may live in a nested iframe, whose events won't bubble across the
   // iframe boundary to the outer window).
@@ -3082,6 +3175,27 @@ function healHighlight(innerWin: Window) {
 
 /* ----------------------------- translate + popup ----------------------------- */
 
+/** 让点击加词的等待方在成功和失败终态都能立即继续，避免失败后空等超时。 */
+function settleWordButtonTranslation(
+  btn: HTMLButtonElement | null,
+  result: string,
+  phon = "",
+): void {
+  if (!btn) return;
+  btn.dataset.trResult = result;
+  btn.dataset.phon = phon;
+  btn.dataset.trReady = "1";
+  try {
+    const resolve = (btn as any)._trReadyResolve as
+      | ((value: string) => void)
+      | undefined;
+    (btn as any)._trReadyResolve = null;
+    resolve?.(result);
+  } catch {
+    /* ignore */
+  }
+}
+
 async function doTranslate(
   innerWin: Window,
   reader: _ZoteroTypes.ReaderInstance,
@@ -3396,6 +3510,9 @@ async function doTranslate(
   }
 
   if (!tr.ok) {
+    // 失败也是翻译终态：正在等待的加词点击应立即走“缺释义/稍后重试”
+    // 流程，而不是再等待一个永远不会到来的 _trReady 信号。
+    settleWordButtonTranslation(wordBtn, "");
     status.textContent =
       tr.error === "no-engine"
         ? getString("hover-popup-no-engine")
@@ -3438,18 +3555,9 @@ async function doTranslate(
     if (phonText) phonText = "/" + phonText + "/";
   }
 
-  // Store translation data on button for wordbook addition
-  if (wordBtn) {
-    wordBtn.dataset.trResult = expText;
-    wordBtn.dataset.phon = phonText;
-    // 性能（v0.3.8）：通知点击处理器「词典释义已就绪」，替代旧的 200ms 轮询。
-    try {
-      (wordBtn as any)._trReadyResolve?.(expText);
-      (wordBtn as any)._trReadyResolve = null;
-    } catch {
-      /* ignore */
-    }
-  }
+  // Store translation data on button for wordbook addition. 同时唤醒点击
+  // 处理器；成功和上面的失败分支共用同一个终态信号，不使用轮询。
+  settleWordButtonTranslation(wordBtn, expText, phonText);
 
   // ── 发音功能：音频 URL 链收集（需求一/二/三共用） ──
   // 优先级（用户需求，弹窗与面板统一的三级链）：
@@ -3564,8 +3672,11 @@ async function autoAddWordWithButton(
   contextLine?: string,
 ) {
   const win = btn.ownerDocument?.defaultView as Window | null;
+  // 用户在翻译完成前已手动点击时，不再重复发起一次自动加词。
+  if (btn.dataset.addState !== "idle" || btn.hasAttribute("disabled")) return;
   if (win) cancelPopupAutoClose(win);
   btn.innerHTML = LOADING_ICON_SVG;
+  btn.dataset.addState = "loading";
   btn.setAttribute("disabled", "true");
   try {
     const annotationCtx = win
@@ -3578,10 +3689,12 @@ async function autoAddWordWithButton(
       annotationCtx,
       contextLine,
     );
+    btn.dataset.addState = ok ? "success" : "error";
     btn.textContent = ok ? "✓" : "✗";
     btn.style.color = ok ? "#22c55e" : "#ef4444";
     btn.style.borderColor = ok ? "#22c55e" : "#ef4444";
   } catch (e) {
+    btn.dataset.addState = "error";
     btn.textContent = "✗";
     btn.style.color = "#ef4444";
     btn.style.borderColor = "#ef4444";
@@ -3591,6 +3704,7 @@ async function autoAddWordWithButton(
     if (win) resumePopupAutoClose(win);
     setTimeout(() => {
       btn.innerHTML = PLUS_ICON_SVG;
+      btn.dataset.addState = "idle";
       btn.style.color = "var(--hte-raw, #666666)";
       btn.style.borderColor = "var(--hte-btn-border, rgba(130,130,130,0.38))";
       btn.removeAttribute("disabled");
@@ -3759,26 +3873,27 @@ function schedulePopupAutoClose(innerWin: Window) {
 }
 
 /** Internal: arm a setTimeout that fires at `expiry` (absolute ms).
- *  Before closing the popup it checks whether the word-button is still
- *  in a feedback cycle (\"✓\" / \"✗\").  If so it re-arms
- *  instead of closing — this guarantees the popup survives the full
- *  button cycle regardless of timer-cancellation timing edge cases. */
-function _armCloseTimer(win: Window, expiry: number) {
-  const remaining = Math.max(0, expiry - Date.now());
+ *  Loading/success/error states keep the popup alive until the feedback cycle
+ *  finishes.  The expected popup identity prevents a stale timer from closing
+ *  a newer popup which happens to reuse the same DOM id. */
+function _armCloseTimer(
+  win: Window,
+  expiry: number,
+  expectedPopup: Element | null = win.document.getElementById(POPUP_ID),
+  delayOverride?: number,
+) {
+  const remaining = delayOverride ?? Math.max(0, expiry - Date.now());
   (win as any).__hoverCloseTimer = win.setTimeout(() => {
     const popup = win.document.getElementById(POPUP_ID);
-    if (!popup) return;
-    // 加号与加载态均为 SVG，不能用 textContent 判断状态；使用独立标记，
-    // 确保加载/成功/失败反馈期间不会被旧自动关闭计时器提前销毁。
+    if (!popup || popup !== expectedPopup) return;
+    // 加号与加载态均为 SVG，不能用 textContent 判断状态；使用独立标记。
     const btn = popup.querySelector(
       "button[data-hte-word-btn]",
     ) as HTMLButtonElement | null;
     if (btn && btn.dataset.addState !== "idle") {
-      // Button cycle still in progress — keep popup alive 1 more
-      // second, then close regardless to prevent a runaway loop.
-      (win as any).__hoverCloseTimer = win.setTimeout(() => {
-        clearPopup(win);
-      }, 1000);
+      // 网络慢时也不能一秒后强制销毁正在加词的弹窗。每秒复核一次，
+      // 成功/失败反馈恢复 idle 后才按原截止时间关闭。
+      _armCloseTimer(win, expiry, popup, 1000);
       return;
     }
     clearPopup(win);
@@ -3877,13 +3992,11 @@ async function fillDictionaryResult(
     return;
   }
   try {
-    const task = await pdf.api.translate(word, {
-      pluginID: config.addonID,
-      service: dictSource,
-      itemID: reader.itemID,
-    });
-    if (task && task.status === "success" && task.result) {
-      const formatted = String(task.result)
+    // 与词典引擎及加词完整释义共用 fetchDictResult 的 Promise 缓存。
+    // 旧实现在这里直接调用 pdf.api.translate，完整模式会重复请求同一词条。
+    const dictResult = await fetchDictResult(word, reader);
+    if (dictResult?.result) {
+      const formatted = String(dictResult.result)
         .replace(/;\s*/g, "\n")
         .replace(/^\n+/, "");
       // 双弹窗竞态校验：词典查询有网络延迟，期间用户可能已移到新词——
@@ -3989,13 +4102,16 @@ async function translateWord(
   const cacheKey = makeCacheKey(word, cacheServiceKey, langfrom, langto);
 
   // D2: dedup concurrent requests by caching the promise itself.
-  const cached = translateCache.get(cacheKey);
+  const cached = readLookupCache(translateCache, cacheKey);
   if (cached) {
     dbg(`translate cache hit for "${word}"`);
     return cached;
   }
 
   const promise = (async () => {
+    // 让 promise 变量先完成赋值，再进入可能同步抛错的 API 调用；
+    // catch 中的 identity 校验因此始终安全。
+    await Promise.resolve();
     try {
       const task = await pdf.api.translate(word, {
         pluginID: config.addonID,
@@ -4008,7 +4124,6 @@ async function translateWord(
         `translate result status=${task.status} len=${(task.result || "").length} extra=${(task.extraTasks || []).length}`,
       );
       const succeeded = task?.status === "success";
-      if (!succeeded) translateCache.delete(cacheKey); // 临时失败不得永久缓存
       return {
         ok: succeeded,
         result: task.result || "",
@@ -4016,13 +4131,16 @@ async function translateWord(
       };
     } catch (e: any) {
       dbg(`translate error: ${e?.message || e}`);
-      // Remove failed entry so retries go fresh.
-      translateCache.delete(cacheKey);
       return { ok: false, result: "", error: String(e?.message || e) };
     }
   })();
 
-  translateCache.set(cacheKey, promise);
+  // 临时失败不得永久缓存；identity 校验避免旧请求删除新重试。
+  void promise.then((result) => {
+    if (!result.ok) deleteLookupCacheIfCurrent(translateCache, cacheKey, promise);
+  });
+
+  writeLookupCache(translateCache, cacheKey, promise);
   return promise;
 }
 
@@ -4615,6 +4733,25 @@ async function buildAnnotationCtxFromButton(
   };
 }
 
+/** 等待一个 Promise，但设置绝对截止时间的一部分；结束时清理计时器。 */
+async function waitPromiseAtMost<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T | null> {
+  if (timeoutMs <= 0) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 function maybeAddWordButton(
   innerWin: Window,
   container: HTMLElement,
@@ -4685,24 +4822,22 @@ function maybeAddWordButton(
     // 避免把空翻译 / 简译写入生词本 / 注释。
     // 注意：不能拿 _trPromise 的 result（简译）补写 dataset——主流程在
     // 翻译完成后还会 fetchDictResult 取完整字典释义并写入 dataset.trResult
-    // （expText 优先字典释义）。这里只等翻译主体完成，然后轮询等主流程
-    // 把字典释义写入 dataset，保证落库的是字典释义而非简译。
+    // （expText 优先字典释义）。这里只等翻译主体完成，再通过 Promise 信号等待
+    // 主流程写入完整释义，保证落库的是字典释义而非简译。
     const WAIT_TRANSLATION_MS = 12000;
+    const translationDeadline = Date.now() + WAIT_TRANSLATION_MS;
     try {
       const pending = (btn as any)._trPromise as Promise<any> | undefined;
       if (pending) {
-        // 等翻译主体完成（简译显示；随后主流程继续取字典释义写 dataset）
-        await Promise.race([
+        // 等翻译主体完成（简译显示；随后主流程继续取字典释义写 dataset）。
+        await waitPromiseAtMost(
           pending,
-          new Promise<null>((resolve) =>
-            setTimeout(() => resolve(null), WAIT_TRANSLATION_MS),
-          ),
-        ]);
+          Math.max(0, translationDeadline - Date.now()),
+        );
       }
-      // 等主流程把词典释义写入 dataset.trResult（Promise 信号，超时兜底）。
-      // 性能（v0.3.8）：用主翻译完成时 resolve 的 _trReady 替代旧的 200ms 轮询，
-      // 点击瞬间即可继续，不再空转等待。
-      if (!btn.dataset.trResult) {
+      // trReady 同时覆盖成功和失败终态。两个阶段共享同一个 12 秒绝对
+      // 截止时间，不再各等 12 秒；已失败时这里会直接跳过。
+      if (btn.dataset.trReady !== "1") {
         let ready = (btn as any)._trReady as Promise<string> | undefined;
         if (!ready) {
           ready = new Promise<string>((resolve) => {
@@ -4710,12 +4845,10 @@ function maybeAddWordButton(
           });
           (btn as any)._trReady = ready;
         }
-        await Promise.race([
+        await waitPromiseAtMost(
           ready,
-          new Promise<null>((resolve) =>
-            setTimeout(() => resolve(null), WAIT_TRANSLATION_MS),
-          ),
-        ]);
+          Math.max(0, translationDeadline - Date.now()),
+        );
       }
     } catch {
       /* ignore */
@@ -4910,10 +5043,12 @@ export async function fetchDictResult(
     // 目标语言会影响词典结果，必须参与缓存键，避免切换语言后复用旧释义。
     const langto = getPdfTranslateTargetLang();
     const cacheKey = `${word}|${dictSource}|${langto}`;
-    const cached = dictCache.get(cacheKey);
+    const cached = readLookupCache(dictCache, cacheKey);
     if (cached) return cached;
 
-    const promise = (async () => {
+    const promise = (async (): Promise<DictResult | null> => {
+      // 与 translateWord 相同，先让出一次微任务，确保缓存写入先于第三方调用。
+      await Promise.resolve();
       try {
         // 显式传 langfrom/langto（与 translateWord 一致）：hover 目标总是
         // 英文单词。缺省时 pdf-translate 会走 autoDetectLanguage 自动推断，
@@ -4934,7 +5069,6 @@ export async function fetchDictResult(
           dbg(
             `fetchDictResult: non-success for "${word}" (service=${dictSource}, status=${task?.status})`,
           );
-          dictCache.delete(cacheKey);
           return null;
         }
         return {
@@ -4946,12 +5080,16 @@ export async function fetchDictResult(
         dbg(
           `fetchDictResult: request error for "${word}" (service=${dictSource}): ${String((e as any)?.message || e)}`,
         );
-        dictCache.delete(cacheKey);
         return null;
       }
     })();
 
-    dictCache.set(cacheKey, promise);
+    // 失败结果不缓存（identity 校验防止旧请求删掉新一次成功的重试）。
+    void promise.then((result) => {
+      if (!result) deleteLookupCacheIfCurrent(dictCache, cacheKey, promise);
+    });
+
+    writeLookupCache(dictCache, cacheKey, promise);
     return promise;
   } catch {
     return null;
@@ -5798,6 +5936,14 @@ function clearHover(innerWin: Window) {
 }
 
 function clearPopup(innerWin: Window) {
+  // 即使 DOM 已不存在，也必须撤销旧计时器和截止时间；否则随后创建的新
+  // 弹窗可能被上一个弹窗的 close timer 误关。
+  cancelPopupAutoClose(innerWin);
+  try {
+    delete (innerWin as any).__hoverCloseExpiry;
+  } catch {
+    /* ignore */
+  }
   const el = innerWin.document.getElementById(POPUP_ID);
   // 双弹窗:释义弹窗独立清理——不能依赖主弹窗存在(原早退守卫会漏删)
   const dictEl = innerWin.document.getElementById(DICT_POPUP_ID);

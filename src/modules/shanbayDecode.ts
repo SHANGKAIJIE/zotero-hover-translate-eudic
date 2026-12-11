@@ -277,22 +277,24 @@ export function parseExportResponse(decoded: string): { content: string }[] {
   if (!decoded) return [];
   try {
     const data = JSON.parse(decoded);
+    const normalize = (items: any[]): { content: string }[] =>
+      items.map((obj: any) => {
+        if (!obj || typeof obj !== "object") return { content: "" };
+        const vocab = obj.vocabulary && typeof obj.vocabulary === "object"
+          ? obj.vocabulary
+          : obj;
+        const raw = vocab.content ?? vocab.word ?? "";
+        return { content: typeof raw === "string" ? raw.trim() : "" };
+      }).filter((item: { content: string }) => item.content);
     // Format: {objects:[{vocabulary:{content:"..."}}]}
-    if (data.objects && Array.isArray(data.objects)) {
-      return data.objects
-        .map((obj: any) => {
-          const vocab = obj.vocabulary || obj;
-          return { content: vocab.content || vocab.word || "" };
-        })
-        .filter((item: { content: string }) => item.content);
-    }
+    if (data.objects && Array.isArray(data.objects)) return normalize(data.objects);
     // Plain array
-    if (Array.isArray(data)) return data;
+    if (Array.isArray(data)) return normalize(data);
     // Nested items/words/data
     const items = data.items || data.words || data.data || [];
-    if (Array.isArray(items)) return items;
+    if (Array.isArray(items)) return normalize(items);
     // Single item
-    if (data.content || data.word) return [data];
+    if (data.content || data.word) return normalize([data]);
     return [];
   } catch {
     return [];

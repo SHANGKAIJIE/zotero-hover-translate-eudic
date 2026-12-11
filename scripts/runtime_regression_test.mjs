@@ -179,6 +179,23 @@ async function testPageBundleLRU() {
   delete globalThis.__hteLRUCalls;
 }
 
+async function testWindowReaderGuards() {
+  const previousZotero = globalThis.Zotero;
+  try {
+    const { getAllReaders, getReaderInnerWindow } = await loadTsModule("src/utils/window.ts");
+    globalThis.Zotero = { Reader: { getReaders: () => ({}) } };
+    assert.deepEqual(getAllReaders(), []);
+    const fallback = { marker: true };
+    globalThis.Zotero = { Reader: { getReaders: () => { throw new Error("legacy"); }, _readers: [fallback] } };
+    assert.deepEqual(getAllReaders(), [fallback]);
+    assert.equal(getReaderInnerWindow({ _iframe: { contentWindow: {} } }), undefined);
+    const inner = { document: {} };
+    assert.equal(getReaderInnerWindow({ _iframe: { contentWindow: inner } }), inner);
+  } finally {
+    globalThis.Zotero = previousZotero;
+  }
+}
+
 async function testWordbookStoragePlatforms() {
   const prefs = {};
   const { hasWordbookStorage } = await loadTsModule(
@@ -204,6 +221,8 @@ async function testWordbookStoragePlatforms() {
   ]) {
     prefs.wordbookPlatform = platform;
     prefs[tokenKey] = "";
+    assert.equal(hasWordbookStorage(), false);
+    prefs[tokenKey] = "   ";
     assert.equal(hasWordbookStorage(), false);
     prefs[tokenKey] = "token";
     assert.equal(hasWordbookStorage(), true);
@@ -299,16 +318,142 @@ async function testLocalWordbook() {
   assert.equal(reads, 1, "external modification must trigger a fresh read");
 }
 
-async function testZoteroNoteQueueAndCache() {
-  const { addWordToNote, getWordsFromNote } = await loadTsModule(
-    "src/modules/zoteroNote.ts",
-    {
-      "./lemmatize": "export function toLemma(word) { return word; }",
+async function testTerminologyStorage() {
+  const mod = await loadTsModule("src/modules/terminology.ts", {
+    "../utils/prefs": "export function getPref(key) { return globalThis.__hteTermPrefs[key]; }",
+  });
+  globalThis.__hteTermPrefs = { terminologyNoteTitle: "术语库" };
+  const file = {
+    path: "C:\\test\\terminology.csv", content: "", existsValue: false, mtime: 0,
+    exists() { return this.existsValue; }, append() {},
+    get lastModifiedTime() { return this.mtime; },
+    get fileSize() { return Buffer.byteLength(this.content, "utf8"); },
+  };
+  let reads = 0;
+  let writes = 0;
+  let failReads = false;
+  const notes = new Map();
+  let searches = 0;
+  let saves = 0;
+  let nextID = 1;
+  class FakeTermNote {
+    constructor() { this.id = nextID++; this.libraryID = 1; this.html = ""; this.tags = []; }
+    isNote() { return true; }
+    setNote(html) { this.html = html; }
+    getNote() { return this.html; }
+    addTag(tag) { if (!this.tags.includes(tag)) this.tags.push(tag); }
+    getTags() { return this.tags.map((tag) => ({ tag })); }
+    async reload() {}
+    async saveTx() { saves++; notes.set(this.id, this); }
+  }
+  globalThis.Components = {
+    interfaces: { nsIFile: {}, nsIProperties: {} },
+    classes: {
+      "@mozilla.org/file/directory_service;1": {
+        getService() { return { get: () => file }; },
+      },
     },
-  );
+  };
+  globalThis.Zotero = {
+    Libraries: { userLibraryID: 1 }, Item: FakeTermNote,
+    Items: { get: (id) => notes.get(id) || null },
+    Search: class { addCondition() {} async search() { searches++; return [...notes.keys()]; } },
+    File: {
+      async getContentsAsync() {
+        if (failReads) throw new Error("locked");
+        reads++; return file.content;
+      },
+      async putContentsAsync(_file, content) {
+        writes++; file.content = content; file.existsValue = true; file.mtime++;
+      },
+    },
+    debug() {},
+  };
+
+  const added = await Promise.all(["alpha", "beta", "gamma"].map((term) =>
+    mod.addTerm({ term, exp: `释义-${term}` }),
+  ));
+  assert.deepEqual(added, [true, true, true]);
+  assert.deepEqual((await mod.getTerms()).map((row) => row.term), ["alpha", "beta", "gamma"]);
+  await mod.getTerms();
+  assert.equal(reads, 0, "unchanged terminology CSV must use its snapshot");
+  assert.equal(await mod.addTerm({ term: "  ", exp: "invalid" }), false);
+
+  await mod.addTerm({ term: "delta", status: "failed", tries: 1 });
+  assert(await mod.addTerm({ term: "DELTA", abbr: "D", exp: "补全" }));
+  let rows = await mod.getTerms();
+  assert.equal(rows.find((row) => row.term === "delta")?.exp, "补全");
+  assert.equal(rows.find((row) => row.term === "delta")?.status, "");
+  const beforeNoOp = writes;
+  const deltaIndex = rows.findIndex((row) => row.term === "delta");
+  assert.equal(await mod.updateTermByIndex(deltaIndex, { exp: "补全", abbr: "D" }), true);
+  assert.equal(writes, beforeNoOp, "unchanged terminology edit must not write");
+  assert.equal(await mod.updateTermByIndex(deltaIndex, { term: "beta" }), false);
+  assert.equal(writes, beforeNoOp);
+
+  assert(await mod.deleteTerminologyEntries("local", [
+    { term: "alpha", src: "" }, { term: "BETA", src: "" }, { term: "missing", src: "" },
+  ]));
+  assert.equal(writes, beforeNoOp + 1, "local batch terminology deletion must write once");
+  rows = await mod.getTerms();
+  assert.deepEqual(new Set(rows.map((row) => row.term)), new Set(["gamma", "delta"]));
+  assert.equal(await mod.deleteTerminologyEntries("local", [{ term: "missing", src: "" }]), false);
+  assert.equal(writes, beforeNoOp + 1);
+
+  failReads = true;
+  file.mtime++;
+  assert.equal(await mod.addTerm({ term: "must-not-overwrite", exp: "x" }), false);
+  assert.equal(writes, beforeNoOp + 1, "read failure must never overwrite terminology CSV");
+  failReads = false;
+
+  assert.deepEqual(await Promise.all([
+    mod.addTermToNote({ term: "note-a", exp: "A" }),
+    mod.addTermToNote({ term: "note-b", exp: "B" }),
+  ]), [true, true]);
+  assert.equal(notes.size, 1);
+  assert.equal(searches, 1);
+  await mod.addTermToNote({ term: "note-c", exp: "C" });
+  assert.equal(searches, 1, "terminology note lookup must be cached");
+  const note = [...notes.values()][0];
+  const multiline = mod.renderTermEntryHTML({ term: "multi", exp: "第一行\n第二行" });
+  assert(multiline.includes("第一行<br>第二行"));
+  assert.equal(mod.parseTermNoteHTML(`<ul>${multiline}</ul>`)[0].exp, "第一行\n第二行");
+
+  await mod.addTermToNote({ term: "note-failed", status: "failed", tries: 1 });
+  await mod.addTermToNote({ term: "note-failed", exp: "恢复" });
+  let parsed = mod.parseTermNoteHTML(note.getNote());
+  assert.equal(parsed.find((row) => row.term === "note-failed")?.status, "");
+  const beforeNoteNoOp = saves;
+  assert.equal(await mod.updateTermInNote("术语库", "note-failed", { exp: "恢复" }), true);
+  assert.equal(saves, beforeNoteNoOp);
+  assert.equal(await mod.updateTermInNote("术语库", "missing", { exp: "x" }), false);
+  assert.equal(await mod.updateTermInNote("术语库", "note-c", { term: "note-a" }), false);
+  assert(await mod.deleteTermsFromNote("术语库", ["note-a", "NOTE-B", "missing"]));
+  assert.equal(saves, beforeNoteNoOp + 1, "note batch terminology deletion must save once");
+  parsed = mod.parseTermNoteHTML(note.getNote());
+  assert(!parsed.some((row) => ["note-a", "note-b"].includes(row.term)));
+  assert(parsed.some((row) => row.term === "note-c"));
+  assert.equal(await mod.deleteTermsFromNote("术语库", ["missing"]), false);
+  assert.equal(saves, beforeNoteNoOp + 1);
+  delete globalThis.__hteTermPrefs;
+}
+
+async function testZoteroNoteQueueAndCache() {
+  const {
+    addWordToNote,
+    getWordsFromNote,
+    parseNoteHTML,
+    renderEntryHTML,
+    retryFailedWords,
+    updateWordInNote,
+    deleteWordsFromNote,
+  } = await loadTsModule("src/modules/zoteroNote.ts", {
+    "./lemmatize": "export function toLemma(word) { return word; }",
+  });
   const notes = new Map();
   let nextID = 1;
   let searches = 0;
+  let saves = 0;
   class FakeNote {
     constructor() {
       this.id = nextID++;
@@ -333,6 +478,7 @@ async function testZoteroNoteQueueAndCache() {
     }
     async reload() {}
     async saveTx() {
+      saves++;
       await new Promise((r) => setTimeout(r, 4));
       notes.set(this.id, this);
     }
@@ -350,6 +496,26 @@ async function testZoteroNoteQueueAndCache() {
       }
     },
     debug() {},
+    Prefs: {
+      get(key) {
+        if (key.endsWith(".translateSource")) return "mock";
+        if (key.endsWith(".targetLanguage")) return "zh-CN";
+        if (key.endsWith(".enableDict")) return false;
+        return "";
+      },
+    },
+    Utilities: { randomString: () => "test" },
+    PDFTranslate: {
+      data: {
+        translate: {
+          services: {
+            async runTranslationTask(task) {
+              return globalThis.__hteRunNoteTranslation(task);
+            },
+          },
+        },
+      },
+    },
   };
   const added = await Promise.all([
     addWordToNote({ title: "生词本", word: "alpha", exp: "甲" }),
@@ -379,6 +545,101 @@ async function testZoteroNoteQueueAndCache() {
     1,
     "subsequent adds should reuse the validated note cache",
   );
+
+  const multiline = parseNoteHTML(
+    `<ul>${renderEntryHTML({ word: "multi", exp: "第一行\n第二行" })}</ul>`,
+  );
+  assert.equal(multiline[0].exp, "第一行\n第二行");
+  assert(
+    renderEntryHTML({ word: "multi", exp: "第一行\n第二行" }).includes("第一行<br>第二行"),
+    "multiline definitions must render explicit line breaks",
+  );
+
+  await addWordToNote({
+    title: "生词本",
+    word: "retry-a",
+    status: "failed",
+    tries: 1,
+  });
+  await addWordToNote({
+    title: "生词本",
+    word: "retry-b",
+    status: "failed",
+    tries: 1,
+  });
+  const note = [...notes.values()][0];
+  let injectedExternal = false;
+  globalThis.__hteRunNoteTranslation = async (task) => {
+    if (task.raw === "retry-a" && !injectedExternal) {
+      injectedExternal = true;
+      note.setNote(
+        note
+          .getNote()
+          .replace(
+            "</ul>",
+            `${renderEntryHTML({ word: "external", exp: "外部编辑" })}</ul>`,
+          ),
+      );
+    }
+    task.status = task.raw === "retry-a" ? "success" : "failed";
+    task.result = task.status === "success" ? "自动补全" : "";
+    task.audio = [];
+  };
+  const beforeRetry = saves;
+  assert.equal(await retryFailedWords(), 2);
+  assert.equal(saves, beforeRetry + 1, "one retry round must save the note once");
+  let parsed = parseNoteHTML(note.getNote());
+  assert.equal(parsed.find((r) => r.word === "retry-a").exp, "自动补全");
+  assert.equal(parsed.find((r) => r.word === "retry-b").tries, 2);
+  assert.equal(
+    parsed.find((r) => r.word === "external").exp,
+    "外部编辑",
+    "retry must preserve external note edits made during translation",
+  );
+
+  assert.equal(
+    await updateWordInNote("生词本", "retry-b", { exp: "人工补全" }),
+    true,
+  );
+  parsed = parseNoteHTML(note.getNote());
+  assert.equal(parsed.find((r) => r.word === "retry-b").status, "");
+  assert.equal(parsed.find((r) => r.word === "retry-b").tries, 0);
+  const beforeNoOp = saves;
+  assert.equal(
+    await updateWordInNote("生词本", "retry-b", { exp: "人工补全" }),
+    true,
+  );
+  assert.equal(saves, beforeNoOp, "unchanged note edits must not save again");
+
+  await addWordToNote({
+    title: "生词本",
+    word: "recover",
+    status: "failed",
+    tries: 1,
+  });
+  await addWordToNote({
+    title: "生词本",
+    word: "recover",
+    exp: "恢复释义",
+  });
+  parsed = parseNoteHTML(note.getNote());
+  assert.equal(parsed.find((r) => r.word === "recover").exp, "恢复释义");
+  assert.equal(parsed.find((r) => r.word === "recover").status, "");
+
+  for (const [word, exp] of [["bulk-a", "A"], ["bulk-b", "B"], ["bulk-c", "C"]]) {
+    assert(await addWordToNote({ title: "生词本", word, exp }));
+  }
+  const beforeBulk = saves;
+  assert.equal(
+    await deleteWordsFromNote("生词本", ["bulk-a", "BULK-B", "missing"]),
+    true,
+  );
+  assert.equal(saves, beforeBulk + 1, "batch note deletion must save once");
+  parsed = parseNoteHTML(note.getNote());
+  assert(!parsed.some((r) => ["bulk-a", "bulk-b"].includes(r.word)));
+  assert.equal(parsed.find((r) => r.word === "bulk-c")?.exp, "C");
+  assert.equal(await deleteWordsFromNote("生词本", ["missing"]), false);
+  assert.equal(saves, beforeBulk + 1, "missing batch targets must not save");
 }
 
 async function testMaimemoQueueAndFailure() {
@@ -388,10 +649,12 @@ async function testMaimemoQueueAndFailure() {
   let content = "//";
   const posts = [];
   let failNext = false;
+  let lastAuthorization = "";
   globalThis.Zotero = {
     debug() {},
     HTTP: {
       async request(method, _url, options) {
+        lastAuthorization = options.headers.Authorization;
         if (method === "GET") {
           return {
             status: 200,
@@ -438,6 +701,13 @@ async function testMaimemoQueueAndFailure() {
   );
   assert.equal(content, "//\nalpha\nbeta\ngamma");
   assert.equal(posts.filter((p) => p.endsWith("gamma")).length, 2);
+  client.setToken("  replacement-token  ");
+  assert.equal((await client.addWord("  delta  ", "n1")).success, true);
+  assert.equal(content, "//\nalpha\nbeta\ngamma\ndelta");
+  assert.equal(lastAuthorization, "Bearer replacement-token");
+  const postCount = posts.length;
+  assert.equal((await client.addWord("   ", "n1")).success, false);
+  assert.equal(posts.length, postCount, "blank words must not issue a POST");
 }
 
 async function testWordBoundaries() {
@@ -961,6 +1231,21 @@ async function testAnnotationCChannelRectsForBothMarkTypes() {
       { pageIndex: 4, rects: [[50, 60, 70, 80]] },
       "the native selection position must be persisted verbatim",
     );
+    viewerWin.PDFViewerApplication.pdfViewer._pages[4] = {
+      viewport: { convertToPDFPoint: (x, y) => [x * 2, y * 2] },
+    };
+    viewerWin.document = {
+      querySelector: () => ({ getBoundingClientRect: () => ({ left: 10, top: 20 }) }),
+    };
+    assert.equal(await syncWordAnnotation({
+      attachmentID: 7,
+      word: "legacy",
+      translation: "",
+      reader,
+      pageIndex: 4,
+      viewportRects: [{ left: 20, top: 30, width: 5, height: 10 }],
+    }), true, "legacy convertToPDFPoint alias must be callable");
+    assert.deepEqual(saved[3].position.rects, [[20, 20, 30, 40]]);
     const selectionSource = await readFile(
       path.join(root, "src/modules/selectionButton.ts"),
       "utf8",
@@ -1238,6 +1523,27 @@ async function testHotPathOptimizationContracts() {
     "source locating must overlap translation waits after a click",
   );
   assert.ok(clickBody.includes("btn.dataset.addState = \"loading\""));
+  assert.ok(clickBody.includes("const translationDeadline ="));
+  assert.ok(clickBody.includes("translationDeadline - Date.now()"));
+  assert.equal(
+    clickBody.includes("Promise.race(["),
+    false,
+    "translation and dictionary waits must use their shared absolute deadline",
+  );
+  assert.ok(clickBody.includes('btn.dataset.trReady !== "1"'));
+  assert.ok(source.includes('settleWordButtonTranslation(wordBtn, "")'));
+  assert.ok(source.includes("popup !== expectedPopup"));
+  assert.ok(source.includes('if (event === "close")'));
+
+  const fillStart = source.indexOf("async function fillDictionaryResult(");
+  const fillEnd = source.indexOf("async function translateWord(", fillStart);
+  const fillBody = source.slice(fillStart, fillEnd);
+  assert.ok(fillBody.includes("await fetchDictResult(word, reader)"));
+  assert.equal(
+    fillBody.includes("await pdf.api.translate"),
+    false,
+    "the full dictionary popup must reuse the shared dictionary request",
+  );
   assert.ok(source.includes('popup.querySelector(\n      "button[data-hte-word-btn]"'));
   assert.ok(source.includes('const cacheKey = `${word}|${dictSource}|${langto}`'));
 
@@ -1254,12 +1560,365 @@ async function testHotPathOptimizationContracts() {
   );
 }
 
+async function testDictionaryLookupCache() {
+  const stubs = {
+    "../utils/prefs": "export function getPref() { return ''; }",
+    "../utils/locale": "export function getString(s) { return s; }",
+    "../utils/wait": "export async function waitFor() { return false; }",
+    "../utils/window": `
+      export function getAllReaders() { return []; }
+      export function getReaderByTabID() { return undefined; }
+      export function getReaderInnerWindow() { return undefined; }
+      export function getSDTViewWindows() { return []; }
+    `,
+    "./util": `
+      export function wordRangeAtOffset() { return null; }
+      export function snapWordAtOffset() { return null; }
+      export function isSingleEnglishWord() { return true; }
+      export function expandLigatures(s) { return s; }
+      export function isWordChar() { return false; }
+    `,
+    "./lemmatize": "export function toLemma(s) { return s; }",
+    "./eudic": "export function createEudicClientFromPrefs() { return null; }",
+    "./maimemo": "export function createMaimemoClientFromPrefs() { return null; }",
+    "./shanbay": "export function createShanbayClientFromPrefs() { return null; }",
+    "./localWordbook": "export async function addWord() { return true; }",
+    "./zoteroNote": "export async function addWordToNote() { return true; } export function getNoteTitle() { return ''; }",
+    "./addWordShortcut": "export function setActiveAddBtn() {} export function installAddWordShortcut() { return () => {}; }",
+    "./wordbookStorage": "export function hasWordbookStorage() { return false; }",
+    "./pronunciation": `
+      export function setActivePron() {}
+      export function installPronunciationShortcut() { return () => {}; }
+      export function playAudio() {}
+      export function stopAudio() {}
+      export function buildTtsFallbackUrls() { return []; }
+      export function setPronPlaying() {}
+    `,
+    "../locate/word-locator": `
+      export async function locateWord() { return null; }
+      export function findPageIndexFromRange() { return -1; }
+      export function pdfRectsToViewport() { return []; }
+      export function wordAnchorFromLocated() { return null; }
+      export function isInGap() { return false; }
+      export function rangeViewportRects() { return []; }
+      export function isLocateCancelled() { return false; }
+    `,
+    "../locate/pdf-access": "export function getPdfViewerApp() { return null; }",
+    "../locate/page-bundle": `
+      export function clearPageBundleCache() {}
+      export async function getPageBundle() { return null; }
+      export function pagePrewarmIndexes() { return []; }
+      export async function prewarmPageBundles() {}
+    `,
+    "./popupRequestState": "export function finishPopupRequest() { return null; }",
+    "./domMutations": "export function hasExternalHighlightMutation() { return false; } export function mutationsContainIframe() { return false; }",
+    "./wordMissCache": "export function clearWordMiss() {} export function readWordMiss() { return false; } export function writeWordMiss() {}",
+    "./wordbookPanel": "export async function refreshAllPanels() {} export function schedulePanelRefresh() {}",
+    "./annotationSync": "export async function syncWordAnnotation() { return true; }",
+  };
+  const { fetchDictResult, cleanupAll } = await loadTsModule(
+    "src/modules/hoverTranslate.ts",
+    stubs,
+  );
+  let calls = 0;
+  let apiImpl = async (word) => ({
+    status: "success",
+    result: `definition:${word}`,
+    audio: [],
+  });
+  globalThis.Zotero = {
+    Prefs: {
+      get(key) {
+        if (key.endsWith(".enableDict")) return true;
+        if (key.endsWith(".dictSource")) return "testDict";
+        if (key.endsWith(".targetLanguage")) return "zh-CN";
+        return "";
+      },
+    },
+    PDFTranslate: {
+      api: {
+        translate(word) {
+          calls++;
+          return apiImpl(word);
+        },
+      },
+    },
+    debug() {},
+  };
+  const reader = { itemID: 1 };
+  const [left, right] = await Promise.all([
+    fetchDictResult("shared", reader),
+    fetchDictResult("shared", reader),
+  ]);
+  assert.equal(calls, 1, "concurrent dictionary lookups must share a Promise");
+  assert.equal(left, right);
+
+  cleanupAll();
+  calls = 0;
+  for (let i = 0; i < 256; i++) {
+    await fetchDictResult(`word${i}`, reader);
+  }
+  await fetchDictResult("word0", reader); // LRU touch
+  await fetchDictResult("word256", reader);
+  assert.equal(calls, 257);
+  await fetchDictResult("word0", reader);
+  assert.equal(calls, 257, "a recently touched entry must survive eviction");
+  await fetchDictResult("word1", reader);
+  assert.equal(calls, 258, "the oldest untouched entry must be evicted");
+
+  cleanupAll();
+  calls = 0;
+  apiImpl = async () => ({ status: "error", result: "temporary", audio: [] });
+  await fetchDictResult("retry", reader);
+  await fetchDictResult("retry", reader);
+  assert.equal(calls, 2, "failed dictionary results must remain retryable");
+
+  cleanupAll();
+  calls = 0;
+  apiImpl = () => {
+    throw new Error("synchronous API failure");
+  };
+  assert.equal(await fetchDictResult("sync-failure", reader), null);
+  assert.equal(await fetchDictResult("sync-failure", reader), null);
+  assert.equal(calls, 2, "synchronous API errors must be isolated and retryable");
+
+  cleanupAll();
+  calls = 0;
+  let releaseOld;
+  let raceCalls = 0;
+  apiImpl = async (word) => {
+    if (word === "race" && ++raceCalls === 1) {
+      return new Promise((resolve) => {
+        releaseOld = resolve;
+      });
+    }
+    return { status: "success", result: `definition:${word}`, audio: [] };
+  };
+  const oldRequest = fetchDictResult("race", reader);
+  while (!releaseOld) await Promise.resolve();
+  for (let i = 0; i < 256; i++) {
+    await fetchDictResult(`other${i}`, reader);
+  }
+  const freshRequest = fetchDictResult("race", reader);
+  await freshRequest;
+  releaseOld({ status: "error", result: "old failure", audio: [] });
+  await oldRequest;
+  const beforeCachedRead = calls;
+  await fetchDictResult("race", reader);
+  assert.equal(
+    calls,
+    beforeCachedRead,
+    "an old evicted failure must not delete the newer successful retry",
+  );
+  cleanupAll();
+}
+
+async function testReciteSentenceCache() {
+  const mod = await loadTsModule("src/modules/reciteDialog.ts", {
+    "./wordbookPanel": "export async function loadWords(){return {platform:null,words:[]};} export function refreshAllPanels(){}",
+    "./recite": "export function buildQueue(){return [];} export async function grade(){} export function readRecitePrefs(){return {};} export function splitSyllables(w){return [w];}",
+    "./reciteMemory": "export async function loadMemory(){} export async function mutateMemory(){} export function todayDueCount(){return 0;} export function localDate(){return '';}",
+    "./pronunciation": "export function playAudio(){} export function stopAudio(){}",
+    "../utils/prefs": "export function getPref(key){return key==='reciteDictSentenceSource'?'bing':'';} export function setPref(){}",
+    "../utils/window": "export function getAllReaders(){return [];}",
+  });
+  let requests = 0;
+  globalThis.Zotero = {
+    HTTP: {
+      async request(_method, url) {
+        requests++;
+        if (url.includes("cn.bing.com") || url.includes("missing")) return { status: 404, response: "" };
+        return {
+          status: 200,
+          response: JSON.stringify({ blng_sents_part: { "sentence-pair": [{ sentence: "A short sentence.", "sentence-translation": "译文" }] } }),
+        };
+      },
+    },
+    debug() {},
+  };
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    for (let i = 0; i <= 256; i++) {
+      const sentence = await mod.fetchDictSentence(`word-${i}`);
+      assert.equal(sentence.en, "A short sentence.");
+    }
+    assert.equal(requests, 514);
+    await mod.fetchDictSentence(" WORD-256 ");
+    assert.equal(requests, 514, "newest cache entry and trimmed keys must hit");
+    await mod.fetchDictSentence("word-0");
+    assert.equal(requests, 516, "oldest entry beyond 256 must be evicted");
+
+    assert.equal(await mod.fetchDictSentence("missing"), null);
+    assert.equal(await mod.fetchDictSentence("missing"), null);
+    const negativeRequests = requests;
+    now += 60_001;
+    assert.equal(await mod.fetchDictSentence("missing"), null, "negative cache should expire and retry");
+    assert.equal(requests, negativeRequests + 2);
+
+    const concurrentRequests = requests;
+    await Promise.all([mod.fetchDictSentence("concurrent"), mod.fetchDictSentence("concurrent")]);
+    assert.equal(requests, concurrentRequests + 2, "in-flight sentence requests must be shared");
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+async function testPanelOptimizationContracts() {
+  const source = await readFile("src/modules/wordbookPanel.ts", "utf8");
+  assert(source.includes("const SRC_ITEM_CACHE_LIMIT = 1024"));
+  assert(source.includes("const PANEL_REFRESH_DEBOUNCE_MS = 40"));
+  assert(source.includes("await deleteWordsFromNote(getNoteTitle()"));
+  assert(source.includes("await deleteTerminologyEntries("));
+  assert(source.includes("await forgetWords(targets.map"));
+  assert(!source.includes("function confirmClear("), "unused clear path must stay removed");
+  const selection = await readFile("src/modules/selectionButton.ts", "utf8");
+  assert(selection.includes("if (showWordBtn && getPref(\"addWordMode\") === \"auto\")"));
+  assert(selection.includes("let wordSubmission: Promise<boolean> | null"));
+  assert(selection.includes("if (!mounted)"));
+  const preferences = await readFile("src/modules/preferenceScript.ts", "utf8");
+  const refreshFailure = preferences.match(/getCategories failed[\s\S]*?if \(!silent\)/)?.[0] || "";
+  assert(refreshFailure && !refreshFailure.includes("setPref") && !refreshFailure.includes("removeChild"));
+  assert(preferences.lastIndexOf("while (popup.firstChild)") > preferences.indexOf("got ${categories.length}"));
+  assert(preferences.includes("!!win.document?.documentElement"));
+  assert(!preferences.includes("const DEFAULTS"));
+  const noteIcon = await readFile("src/modules/hideNoteIcon.ts", "utf8");
+  assert(noteIcon.includes('return getPref("hideNoteIcon") ? JSON.stringify(getPatchParams()) : "off"'));
+  assert(noteIcon.includes('if (!enabled && key !== "hideNoteIcon") return'));
+  assert(noteIcon.includes("function backfillTaggedOnce()"));
+}
+
+async function testShanbayClientInputAndDecodedArrays() {
+  const previousZotero = globalThis.Zotero;
+  const requests = [];
+  try {
+    const { ShanbayClient } = await loadTsModule("src/modules/shanbay.ts", {
+      "../utils/prefs": "export function getPref(){return '';}",
+    });
+    globalThis.Zotero = {
+      debug() {},
+      HTTP: { async request(method, url, options) {
+        requests.push({ method, url, options });
+        return method === "GET"
+          ? { status: 200, responseText: '{"id":123}' }
+          : { status: 200, responseText: '{"created_at":"now"}' };
+      } },
+    };
+    const client = new ShanbayClient("initial");
+    client.setToken("  replacement-token  ");
+    assert.equal((await client.addWord("  delta  ")).success, true);
+    assert.equal(requests[0].options.headers.Cookie, "auth_token=replacement-token");
+    assert(requests[0].url.endsWith("vocabulary_content=delta"));
+    assert.equal((await client.addWord("   ")).success, false);
+    assert.equal(requests.length, 2, "blank words must not perform lookup or POST");
+    assert.deepEqual(
+      client._decodeExportResponse([{ vocabulary: { content: " alpha " } }, null]),
+      [{ word: "alpha", phon: "", exp: "" }],
+    );
+  } finally {
+    globalThis.Zotero = previousZotero;
+  }
+}
+
+async function testShanbayExportNormalization() {
+  const { parseExportResponse } = await loadTsModule("src/modules/shanbayDecode.ts");
+  assert.deepEqual(
+    parseExportResponse(JSON.stringify([{ vocabulary: { content: " alpha " } }, null, { word: "beta" }, { content: 42 }])),
+    [{ content: "alpha" }, { content: "beta" }],
+  );
+  assert.deepEqual(
+    parseExportResponse(JSON.stringify({ items: [{ vocabulary: { word: "gamma" } }] })),
+    [{ content: "gamma" }],
+  );
+  assert.deepEqual(parseExportResponse("not-json"), []);
+}
+
+async function testEudicClientInputNormalization() {
+  const previousZotero = globalThis.Zotero;
+  const requests = [];
+  try {
+    const { EudicClient } = await loadTsModule("src/modules/eudic.ts", {
+      "../utils/prefs": "export function getPref(){return '';}",
+    });
+    globalThis.Zotero = {
+      debug() {},
+      HTTP: { async request(_method, _url, options) {
+        requests.push(options);
+        return { status: 200, responseText: '{"message":"ok"}' };
+      } },
+    };
+    const client = new EudicClient("NIS initial");
+    client.setToken("  NIS replacement-token  ");
+    assert.equal((await client.addWord("  delta  ", "0")).success, true);
+    assert.equal(requests[0].headers.Authorization, "NIS replacement-token");
+    assert.equal(JSON.parse(requests[0].body).word, "delta");
+    assert.equal((await client.addWord("   ", "0")).success, false);
+    assert.equal(requests.length, 1, "blank words must not reach the API");
+  } finally {
+    globalThis.Zotero = previousZotero;
+  }
+}
+
+async function testEudicExportEscaping() {
+  const previousZotero = globalThis.Zotero;
+  let written = "";
+  try {
+    const { exportWordEntries } = await loadTsModule("src/modules/eudicExport.ts");
+    globalThis.Zotero = {
+      debug() {},
+      File: { async putContentsAsync(_file, content) { written = content; } },
+    };
+    const outFile = { exists: () => false, leafName: "words.tsv", path: "words.tsv" };
+    await exportWordEntries([{ word: "alpha\tbeta" }, { word: "line\nbreak" }], "tsv", { outFile, wordsOnly: true });
+    assert.equal(written, '\uFEFFword\n"alpha\tbeta"\n"line\nbreak"');
+  } finally {
+    globalThis.Zotero = previousZotero;
+  }
+}
+
+async function testServerTokenValidation() {
+  const previousZotero = globalThis.Zotero;
+  const saved = [];
+  try {
+    const mod = await loadTsModule("src/modules/server.ts", {
+      "../utils/prefs": "export function setPref(key,value){ if(globalThis.__hteServerFail===key) throw new Error('disk'); globalThis.__hteServerSaved.push([key,value]); }",
+    });
+    globalThis.__hteServerSaved = saved;
+    globalThis.__hteServerFail = "";
+    globalThis.Zotero = { Server: { Endpoints: {} }, debug() {} };
+    mod.registerServer();
+    for (const [path, key] of [["/shanbay-token/token", "shanbayToken"], ["/maimemo-token/token", "maimemoToken"]]) {
+      const Endpoint = globalThis.Zotero.Server.Endpoints[path];
+      const endpoint = new Endpoint();
+      let response;
+      endpoint.init({ auth_token: "  token-value  " }, (...args) => { response = args; });
+      assert.equal(response[0], 200);
+      assert.deepEqual(saved.at(-1), [key, "token-value"]);
+      endpoint.init({ auth_token: { value: "not-a-string" } }, (...args) => { response = args; });
+      assert.equal(response[0], 400, "non-string token must not enter preferences");
+      globalThis.__hteServerFail = key;
+      endpoint.init(JSON.stringify({ auth_token: "next" }), (...args) => { response = args; });
+      assert.equal(response[0], 500, "preference write failure must produce a response");
+      globalThis.__hteServerFail = "";
+    }
+    mod.unregisterServer();
+    assert.deepEqual(Object.keys(globalThis.Zotero.Server.Endpoints), []);
+  } finally {
+    globalThis.Zotero = previousZotero;
+    delete globalThis.__hteServerSaved;
+    delete globalThis.__hteServerFail;
+  }
+}
+
 const tests = [
   ["Word boundary half-open ranges", testWordBoundaries],
   ["PDF concurrent page isolation", testPdfConcurrency],
   ["page bundle bounded LRU", testPageBundleLRU],
   ["wordbook storage platforms issue #5", testWordbookStoragePlatforms],
+  ["Reader collection and iframe readiness guards", testWindowReaderGuards],
   ["Local CSV queue/cache/external edit", testLocalWordbook],
+  ["terminology storage safety and batching", testTerminologyStorage],
   ["Zotero note queue/cache", testZoteroNoteQueueAndCache],
   ["Cloud surface-form contract", testCloudSurfaceFormContract],
   ["Maimemo queue/cache rollback", testMaimemoQueueAndFailure],
@@ -1283,6 +1942,14 @@ const tests = [
     testAnnotationCChannelRectsForBothMarkTypes,
   ],
   ["hot-path optimization contracts", testHotPathOptimizationContracts],
+  ["dictionary lookup bounded cache", testDictionaryLookupCache],
+  ["wordbook panel optimization contracts", testPanelOptimizationContracts],
+  ["recite sentence bounded and expiring cache", testReciteSentenceCache],
+  ["Bridge token validation and failure response", testServerTokenValidation],
+  ["words-only TSV export escaping", testEudicExportEscaping],
+  ["Eudic token and word normalization", testEudicClientInputNormalization],
+  ["Shanbay export response normalization", testShanbayExportNormalization],
+  ["Shanbay token, blank word, and decoded arrays", testShanbayClientInputAndDecodedArrays],
 ];
 for (const [name, test] of tests) {
   await test();

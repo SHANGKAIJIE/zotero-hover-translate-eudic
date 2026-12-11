@@ -41,7 +41,9 @@ const locatedSentenceCache = new WeakMap<PageBundle, WeakMap<SentenceSegment, Lo
 function splitOptionsKey(splitOptions?: SplitOptions): string {
   const exceptions = splitOptions?.exceptions;
   if (!Array.isArray(exceptions) || exceptions.length === 0) return "";
-  return [...new Set(exceptions)].sort().join("\u0001");
+  return [...new Set(exceptions.map((exception) => exception.toLowerCase()))]
+    .sort()
+    .join("\u0001");
 }
 
 /** 段落级句子分割（按 bundle + splitOptions 缓存，多次调用零重复计算）。 */
@@ -117,10 +119,7 @@ export function sentenceAtPoint(
   if (anchorIndex == null) return null;
   const segments = sentenceSegmentsForPage(bundle, splitOptions);
   if (!segments.length) return null;
-  const segment =
-    segments.find(
-      (entry) => anchorIndex >= entry.startAnchor && anchorIndex <= entry.endAnchor,
-    ) ?? closestSentenceSegment(segments, anchorIndex);
+  const segment = segmentForAnchor(segments, anchorIndex);
   return segment ? cachedLocatedSentence(bundle, segment) : null;
 }
 
@@ -199,25 +198,27 @@ function locatedSentenceFromSegment(
   };
 }
 
-function closestSentenceSegment(
+function segmentForAnchor(
   segments: SentenceSegment[],
   anchorIndex: number,
 ): SentenceSegment | null {
-  let best: SentenceSegment | null = null;
-  let bestDistance = Infinity;
-  for (const segment of segments) {
-    const distance =
-      anchorIndex < segment.startAnchor
-        ? segment.startAnchor - anchorIndex
-        : anchorIndex > segment.endAnchor
-          ? anchorIndex - segment.endAnchor
-          : 0;
-    if (distance < bestDistance) {
-      best = segment;
-      bestDistance = distance;
-    }
+  let lo = 0;
+  let hi = segments.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const segment = segments[mid];
+    if (anchorIndex < segment.startAnchor) hi = mid;
+    else if (anchorIndex > segment.endAnchor) lo = mid + 1;
+    else return segment;
   }
-  return best;
+  // 不在句内时只需比较插入点前后；等距选前一句，与旧线性扫描一致。
+  const before = lo > 0 ? segments[lo - 1] : null;
+  const after = lo < segments.length ? segments[lo] : null;
+  if (!before) return after;
+  if (!after) return before;
+  const beforeDistance = Math.max(0, before.startAnchor - anchorIndex, anchorIndex - before.endAnchor);
+  const afterDistance = Math.max(0, after.startAnchor - anchorIndex, anchorIndex - after.endAnchor);
+  return beforeDistance <= afterDistance ? before : after;
 }
 
 /** 段落区间（anchor 索引闭区间列表）。 */

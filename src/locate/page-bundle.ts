@@ -250,12 +250,10 @@ export function hasCharAtPoint(
     charSpatialCache.set(bundle, index);
   }
   const hit = nearestSpatial(index, { x: px, y: py });
-  if (hit?.rect == null) return false;
-  const r = hit.rect;
-  const tol = Math.max(1, hit.fontSize || r[3] - r[1]) * 0.15;
-  return (
-    px >= r[0] - tol && px <= r[2] + tol && py >= r[1] - tol && py <= r[3] + tol
-  );
+  if (!hit) return false;
+  // 按含容差的命中矩形求最近项；否则不同字号相邻时可能漏掉实际命中的字。
+  const hitRect = charHitRect(hit);
+  return !!hitRect && rectsDist(hitRect, [px, py, px, py]) === 0;
 }
 
 /** 拉取一页单流数据（官方 getPageData，惰性 + 每 reader 每窗口每页缓存）。 */
@@ -675,12 +673,19 @@ export function wordContainingAnchor(
   anchorIndex: number,
 ): WordSpan | null {
   const words = bundle.words;
-  // words 有序，二分或线性
-  for (const word of words) {
-    if (anchorIndex >= word.startAnchor && anchorIndex <= word.endAnchor)
-      return word;
+  if (!Number.isInteger(anchorIndex) || !words.length) return null;
+  // words 按 anchor 闭区间连续且有序；找最后一个 startAnchor <= anchorIndex。
+  let lo = 0;
+  let hi = words.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (words[mid].startAnchor <= anchorIndex) lo = mid + 1;
+    else hi = mid;
   }
-  return null;
+  const word = lo > 0 ? words[lo - 1] : null;
+  return word && anchorIndex >= word.startAnchor && anchorIndex <= word.endAnchor
+    ? word
+    : null;
 }
 
 /** 前后 n 词的上下文文本（不含当前词）。返回 [prevN..prev1, next1..nextN] 拼合。 */

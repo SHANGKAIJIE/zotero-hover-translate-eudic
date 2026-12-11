@@ -54,7 +54,7 @@ function emptyMemory() {
 }
 
 async function testFsrsInitialState() {
-  const { grade } = await loadTsModule("src/modules/recite.ts", {
+  const { grade, nextInterval, buildQueue, retrievability } = await loadTsModule("src/modules/recite.ts", {
     "../utils/prefs": "export function getPref() { return 0.9; }",
     "./reciteMemory": `
       export function initWordMemory() { return { s:0,d:5,r:0,lastReview:null,due:'',reps:0,lapses:0,state:'new',lastRating:null }; }
@@ -82,23 +82,50 @@ async function testFsrsInitialState() {
     );
     assert.equal(result.reps, 1);
   }
+  assert.equal(nextInterval(Number.NaN, Number.NaN), 1);
+  assert.equal(retrievability(Number.NaN, Number.NaN), 0);
+
+  const broken = emptyMemory();
+  broken.words.alpha = {
+    s: Number.NaN, d: Number.NaN, r: Number.NaN, lastReview: null,
+    due: "invalid", reps: Number.NaN, lapses: Number.NaN,
+    state: "review", lastRating: "invalid",
+  };
+  const queue = buildQueue(
+    [{ word: " Alpha ", phon: "", exp: "甲", src: "" }],
+    broken,
+    { sentenceSource: "dict", dailyNew: Number.NaN, dailyLimit: Number.NaN, order: "reviewFirst" },
+  );
+  assert.equal(queue.length, 1, "invalid due dates must not hide review cards");
+  const repaired = await grade(" Alpha ", "good", broken, { desiredRetention: Number.NaN });
+  assert(Number.isFinite(repaired.s) && Number.isFinite(repaired.d));
+  assert(Number.isFinite(repaired.r));
+  assert.equal(repaired.reps, 1);
+  assert(/^\d{4}-\d{2}-\d{2}$/.test(repaired.due));
+  assert(broken.words.alpha, "word keys must be trimmed and lowercased");
 }
 
 async function testMemoryTransactions() {
-  const { setWordCtx, loadMemory } = await loadTsModule(
+  const { setWordCtx, loadMemory, forgetWords, mutateMemory } = await loadTsModule(
     "src/modules/reciteMemory.ts",
     {
       "../utils/prefs": "export function getPref() { return ''; }",
     },
   );
   const file = {
+    path: "C:\\test\\memory.json",
     content: "",
     existsValue: false,
+    mtime: 0,
     exists() {
       return this.existsValue;
     },
     append() {},
+    get lastModifiedTime() { return this.mtime; },
+    get fileSize() { return Buffer.byteLength(this.content, "utf8"); },
   };
+  let reads = 0;
+  let writes = 0;
   globalThis.Components = {
     interfaces: { nsIFile: {}, nsIProperties: {} },
     classes: {
@@ -112,13 +139,16 @@ async function testMemoryTransactions() {
   globalThis.Zotero = {
     File: {
       async getContentsAsync() {
+        reads++;
         await new Promise((r) => setTimeout(r, 4));
         return file.content;
       },
       async putContentsAsync(_file, content) {
+        writes++;
         await new Promise((r) => setTimeout(r, 4));
         file.content = content;
         file.existsValue = true;
+        file.mtime++;
       },
     },
     debug() {},
@@ -131,15 +161,40 @@ async function testMemoryTransactions() {
   assert.deepEqual(Object.keys(memory.words).sort(), ["alpha", "beta"]);
   assert.equal(memory.words.alpha.ctx, "Alpha sentence");
   assert.equal(memory.words.beta.ctx, "Beta sentence");
+  assert.equal(reads, 0, "memory writes should keep the snapshot cache warm");
+
+  memory.words.alpha.ctx = "UI-only mutation";
+  const reloaded = await loadMemory();
+  assert.equal(reloaded.words.alpha.ctx, "Alpha sentence", "loadMemory must return an isolated copy");
+
+  const beforeForget = writes;
+  await forgetWords(["alpha", " BETA ", "missing"]);
+  assert.equal(writes, beforeForget + 1, "batch forget must write once");
+  assert.deepEqual(Object.keys((await loadMemory()).words), []);
+  await forgetWords(["missing"]);
+  assert.equal(writes, beforeForget + 1, "missing memories must not write");
+
+  file.content = "{broken-json";
+  file.mtime++;
+  assert.deepEqual((await loadMemory()).words, {}, "UI may show an empty state for damaged JSON");
+  await assert.rejects(() => mutateMemory(() => true), /JSON|Unexpected|position|property/i);
+  assert.equal(file.content, "{broken-json", "a damaged memory file must never be overwritten by a transaction");
+  assert.equal(writes, beforeForget + 1);
 }
 
 async function testLocalMultilineCsv() {
-  const { getWords, addWord, deleteWordByIndex, deleteWordsByIndexes } =
-    await loadTsModule("src/modules/localWordbook.ts", {
-      "../utils/prefs": "export function getPref() { return ''; }",
-      "./zoteroNote":
-        "export async function translateWordStandalone() { return { ok:false,result:'',phon:'' }; }",
-    });
+  const {
+    getWords,
+    addWord,
+    updateWordByIndex,
+    deleteWordByIndex,
+    deleteWordsByIndexes,
+    retryFailedLocalWords,
+  } = await loadTsModule("src/modules/localWordbook.ts", {
+    "../utils/prefs": "export function getPref() { return ''; }",
+    "./zoteroNote":
+      "export async function translateWordStandalone(word) { return globalThis.__hteTranslateLocal(word); }",
+  });
   const file = {
     content:
       '\uFEFFword,phon,exp,add_time,status,tries,src\nmultiline,,"第一行\n第二行",2026-01-01,,,\n',
@@ -166,12 +221,16 @@ async function testLocalMultilineCsv() {
       },
     },
   };
+  let writes = 0;
+  let failReads = false;
   globalThis.Zotero = {
     File: {
       async getContentsAsync() {
+        if (failReads) throw new Error("temporary read failure");
         return file.content;
       },
       async putContentsAsync(_file, content) {
+        writes++;
         file.content = content;
         file.existsValue = true;
         file.mtime++;
@@ -213,6 +272,75 @@ async function testLocalMultilineCsv() {
   assert.deepEqual(
     (await getWords()).map((r) => r.word),
     ["b"],
+  );
+
+  const beforeNoOp = writes;
+  assert.equal(
+    await updateWordByIndex(0, { word: "b", phon: "", exp: "B", src: "" }),
+    true,
+  );
+  assert.equal(writes, beforeNoOp, "an unchanged panel edit must not rewrite CSV");
+
+  file.content =
+    '\uFEFFword,phon,exp,add_time,status,tries,src\noffline,,,t,failed,1,\n';
+  file.mtime++;
+  assert.equal((await getWords()).length, 1);
+  assert.equal(
+    await addWord({ word: "offline", phon: "/recovered/", exp: "恢复" }),
+    true,
+  );
+  rows = await getWords();
+  assert.equal(rows[0].exp, "恢复");
+  assert.equal(rows[0].status, "");
+  assert.equal(rows[0].tries, 0);
+
+  const preserved = file.content;
+  failReads = true;
+  file.mtime++;
+  assert.equal(
+    await addWord({ word: "must-not-overwrite", exp: "危险" }),
+    false,
+    "an unreadable existing CSV must not be treated as a new file",
+  );
+  failReads = false;
+  assert.equal(file.content, preserved);
+
+  file.content =
+    '\uFEFFword,phon,exp,add_time,status,tries,src\nalpha,,,t,failed,1,\nbeta,,,t,failed,1,\ngamma,,,t,,0,\n';
+  file.mtime++;
+  let injectedExternal = false;
+  globalThis.__hteTranslateLocal = async (word) => {
+    if (word === "alpha" && !injectedExternal) {
+      injectedExternal = true;
+      file.content += "external,,外部编辑,t,,,\n";
+      file.mtime++;
+    }
+    if (word === "beta") return { ok: false, result: "", phon: "" };
+    return { ok: true, result: `释义-${word}`, phon: `/${word}/` };
+  };
+  const beforeRetry = writes;
+  assert.equal(await retryFailedLocalWords(), 2);
+  assert.equal(writes, beforeRetry + 1, "all retries must share one CSV write");
+  rows = await getWords();
+  assert.equal(rows.find((r) => r.word === "alpha").exp, "释义-alpha");
+  assert.equal(rows.find((r) => r.word === "gamma").exp, "释义-gamma");
+  assert.equal(rows.find((r) => r.word === "beta").tries, 2);
+  assert.equal(
+    rows.find((r) => r.word === "external").exp,
+    "外部编辑",
+    "batch retry must preserve external edits made during translation",
+  );
+  const betaIndex = rows.findIndex((r) => r.word === "beta");
+  assert.equal(
+    await updateWordByIndex(betaIndex, { exp: "人工补全" }),
+    true,
+  );
+  rows = await getWords();
+  assert.equal(rows[betaIndex].status, "");
+  assert.equal(
+    rows[betaIndex].tries,
+    0,
+    "manual recovery must remove the entry from future automatic retries",
   );
 }
 
@@ -436,6 +564,9 @@ async function testSelectionObserverLifecycle() {
 
 async function testSelectionAddWordShortcut() {
   const mod = await loadTsModule("src/modules/addWordShortcut.ts");
+  assert.equal(mod.parseKeybinding("Hyper+A"), null);
+  assert.equal(mod.parseKeybinding("ctrl"), null);
+  assert.equal(mod.parseKeybinding("Control+A")?.ctrl, true);
   const prefs = { addWordShortcut: "A" };
   globalThis.Zotero = {
     Prefs: {
@@ -486,6 +617,16 @@ async function testSelectionAddWordShortcut() {
     "a selection button attached after registration must be shortcut-clickable",
   );
   assert.equal(event.prevented, true);
+  btn.ownerDocument = { defaultView: {} };
+  handlers[0]({ ...event, prevented: undefined });
+  assert.equal(clicks, 1, "another Reader's active button must not be clicked");
+  btn.ownerDocument = { defaultView: keyWin };
+  handlers[0]({
+    ...event,
+    prevented: undefined,
+    target: { nodeType: 1, closest: () => ({ contenteditable: "plaintext-only" }) },
+  });
+  assert.equal(clicks, 1, "editable plaintext-only targets must suppress shortcuts");
   mod.setActiveAddBtn(null);
   handlers[0](event);
   assert.equal(clicks, 1, "cleared active button must not receive a shortcut");
@@ -494,8 +635,9 @@ async function testSelectionAddWordShortcut() {
 }
 
 async function testAudioLifecycleAndFailure() {
-  const { playAudio, stopAudio, installPronunciationShortcut, setActivePron } =
+  const { playAudio, stopAudio, installPronunciationShortcut, setActivePron, buildTtsFallbackUrls } =
     await loadTsModule("src/modules/pronunciation.ts");
+  assert.deepEqual(buildTtsFallbackUrls("   "), []);
   let mode = "resolve";
   const audios = [];
   const makeAudio = () => {
@@ -599,6 +741,13 @@ async function testAudioLifecycleAndFailure() {
   );
   stopAudio();
 
+  const beforeReplay = audios.length;
+  playAudio(["https://example.test/normal"], win, undefined, undefined, 10);
+  assert.equal(audios.length, beforeReplay + 1, "stopAudio must reset same-URL debounce");
+  assert.equal(audios.at(-1).playbackRate, 2, "playback rate must be bounded");
+  await tick();
+  stopAudio();
+
   const shortcutPrefs = { pronunciationShortcut: "A", addWordShortcut: "A" };
   globalThis.Zotero = {
     Prefs: {
@@ -644,6 +793,7 @@ async function testSpatialIndexEquivalence() {
     closestAnchorIndex,
     contextAroundWord,
     hasCharAtPoint,
+    wordContainingAnchor,
     rectsDist,
   } = await loadTsModule("src/locate/page-bundle.ts");
   const { maxRowHeight, snapToTextRow } = await loadTsModule(
@@ -711,6 +861,31 @@ async function testSpatialIndexEquivalence() {
     }`.toLowerCase(),
   });
   bundle.words.indexOf = originalIndexOf;
+  assert.equal(
+    wordContainingAnchor(bundle, contextWord.startAnchor),
+    contextWord,
+    "wordContainingAnchor must use the ordered word ranges",
+  );
+  assert.equal(wordContainingAnchor(bundle, -1), null);
+  assert.equal(wordContainingAnchor(bundle, bundle.anchors.length), null);
+
+  const fontBundle = buildPageBundle(0, [
+    { c: "A", offset: 0, rect: [0, 0, 10, 10], fontSize: 10, wordBreakAfter: false },
+    { c: "B", offset: 1, rect: [10.7, 0, 11, 10], fontSize: 1, wordBreakAfter: true },
+  ], [0, 0, 20, 20]);
+  assert(fontBundle);
+  const mixedFontPoint = [11.2, 5, 11.2, 5];
+  assert(
+    rectsDist(fontBundle.chars[1].rect, mixedFontPoint) <
+      rectsDist(fontBundle.chars[0].rect, mixedFontPoint),
+    "fixture must make the wrong raw-rect neighbor closer",
+  );
+  assert.equal(
+    hasCharAtPoint(fontBundle, 11.2, 5),
+    true,
+    "expanded hit rects, not the nearest raw rect, decide gap coverage",
+  );
+
   for (let i = 0; i < 500; i++) {
     const point = { x: random() * 1800 - 150, y: random() * 1800 - 150 };
     let expectedRow = null;
@@ -1151,6 +1326,72 @@ async function testCompoundNonContiguousOffsets() {
     "geometry",
     "anchor.charIndex is a source offset, not a compacted array index",
   );
+  const second = locateWordOnPage(bundle, "limited", {}, {}, 145);
+  assert.equal(second?.word, "limited", "cached word index must preserve compound segment lookup");
+  assert.equal(second?.chars.map((ch) => ch.c).join(""), "limited");
+}
+
+async function testSentenceSplitterBoundaries() {
+  const { splitSentences } = await loadTsModule("src/locate/sentence-splitter.ts");
+  const cases = [
+    ['He said "Hello." Next sentence.', ['He said "Hello."', 'Next sentence.']],
+    ["Really?! Yes.", ["Really?!", "Yes."]],
+    ["Fig. 1 shows the result. Next sentence.", ["Fig. 1 shows the result.", "Next sentence."]],
+    ["Value 3.14 is stable. Next sentence.", ["Value 3.14 is stable.", "Next sentence."]],
+    ['"U.S.A." results differ. Next sentence.', ['"U.S.A." results differ.', 'Next sentence.']],
+    ["E. coli grows. Next sentence.", ["E. coli grows.", "Next sentence."]],
+  ];
+  for (const [text, expected] of cases) {
+    const spans = splitSentences(text);
+    assert.deepEqual(spans.map((span) => span.text), expected);
+    for (const span of spans) {
+      assert.equal(text.slice(span.start, span.end), span.text, "span offsets must round-trip");
+    }
+  }
+  const custom = splitSentences("var. Next sentence.", { exceptions: ["VAR"] });
+  assert.deepEqual(custom.map((span) => span.text), ["var. Next sentence."]);
+}
+
+async function testSentenceAnchorBinarySearch() {
+  const { sentenceSegmentsForPage, sentenceAtPoint } = await loadTsModule(
+    "src/locate/sentence-locator.ts",
+    {
+      "./page-bundle": `
+        export function closestAnchorIndex() { return globalThis.__hteSentenceAnchor; }
+        export function getPageBundle() { throw new Error('unused'); }
+        export function rectsForAnchors() { return [[0, 0, 1, 1]]; }
+      `,
+    },
+  );
+  const pageText = "One. \n\n Two. Three!";
+  const anchors = [...pageText].map((_, index) => ({
+    startOffset: index, endOffset: index + 1,
+    x: index * 2, y: 0, width: 1, height: 10,
+    lineBreakAfter: false, paragraphBreakAfter: false, wordBreakAfter: false,
+  }));
+  const bundle = { pageText, anchors, words: [] };
+  const segments = sentenceSegmentsForPage(bundle);
+  assert(segments.length >= 3);
+  for (let anchorIndex = 0; anchorIndex < anchors.length; anchorIndex++) {
+    const expected = segments.find((entry) =>
+      anchorIndex >= entry.startAnchor && anchorIndex <= entry.endAnchor
+    ) ?? segments.reduce((best, entry) => {
+      const distance = Math.max(0, entry.startAnchor - anchorIndex, anchorIndex - entry.endAnchor);
+      return !best || distance < best.distance ? { entry, distance } : best;
+    }, null)?.entry;
+    globalThis.__hteSentenceAnchor = anchorIndex;
+    const actual = sentenceAtPoint(bundle, { x: 0, y: 0 });
+    assert.equal(
+      actual?.startAnchor,
+      expected?.startAnchor,
+      `binary sentence lookup mismatch at anchor ${anchorIndex}`,
+    );
+    assert.equal(actual?.endAnchor, expected?.endAnchor);
+  }
+  const upper = sentenceSegmentsForPage(bundle, { exceptions: ["One"] });
+  const lower = sentenceSegmentsForPage(bundle, { exceptions: ["one"] });
+  assert.equal(upper, lower, "exception cache keys must use splitter-compatible casing");
+  delete globalThis.__hteSentenceAnchor;
 }
 
 const tests = [
@@ -1172,6 +1413,8 @@ const tests = [
   ["lemma Object.prototype keys", testLemmaPrototypeKeys],
   ["Shanbay invalid Trie input", testShanbayInvalidTrieInput],
   ["compound non-contiguous offsets", testCompoundNonContiguousOffsets],
+  ["sentence anchor binary search equivalence", testSentenceAnchorBinarySearch],
+  ["sentence splitter punctuation boundaries", testSentenceSplitterBoundaries],
 ];
 for (const [name, test] of tests) {
   await test();

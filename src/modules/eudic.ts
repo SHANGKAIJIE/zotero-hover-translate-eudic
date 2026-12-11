@@ -24,6 +24,11 @@ const RATE_LIMITS: { windowMs: number; max: number }[] = [
 /** Shared rate-limit tracker across all EudicClient instances. */
 const waitForRateLimit = createRateLimiter(RATE_LIMITS);
 
+function normalizeEudicToken(token: string): string {
+  const value = (token || "").trim();
+  return value.startsWith("NIS ") ? value.slice(4).trim() : value;
+}
+
 export interface EudicCategory {
   id: string;
   language: string;
@@ -50,14 +55,12 @@ export class EudicClient {
   private language: string;
 
   constructor(token: string, language: string = "en") {
-    // Accept token with or without the "NIS " prefix; normalize to bare token.
-    const t = (token || "").trim();
-    this.token = t.startsWith("NIS ") ? t.slice(4).trim() : t;
+    this.token = normalizeEudicToken(token);
     this.language = language;
   }
 
   setToken(token: string) {
-    this.token = token;
+    this.token = normalizeEudicToken(token);
   }
 
   setLanguage(language: string) {
@@ -260,9 +263,11 @@ export class EudicClient {
     categoryId?: string,
     contextLine?: string,
   ): Promise<EudicAddWordResult> {
+    const normalizedWord = (word || "").trim();
+    if (!normalizedWord) return { success: false, message: "Empty word" };
     const body: any = {
       language: this.language,
-      word,
+      word: normalizedWord,
     };
     if (categoryId && categoryId !== "0") {
       body.category_ids = [categoryId];

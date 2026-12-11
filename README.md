@@ -4,7 +4,7 @@
 
 [![Zotero](https://img.shields.io/badge/Zotero-7%20%7C%208%20%7C%209-blue)](https://www.zotero.org/)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-green)](./LICENSE)
-[![Version](https://img.shields.io/badge/version-0.3.13-orange)](https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases)
+[![Version](https://img.shields.io/badge/version-0.4.0-orange)](https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases)
 [![Using Zotero Plugin Template](https://img.shields.io/badge/Using-Zotero%20Plugin%20Template-blue?style=flat-square&logo=github)](https://github.com/windingwind/zotero-plugin-template)
 
 <img width="731" height="331" alt="微信图片_20260801191142_62_119_看图王" src="https://github.com/user-attachments/assets/61c1bbaa-706a-4d03-93a6-9e964e6eaed1" />
@@ -26,6 +26,16 @@
 - **隐藏便签图标**：按需隐藏 PDF 中高亮/下划线/图片注释的便签图标（支持仅本插件注释 / 全部文本注释两种范围），独立便签图标可单独控制，注释 ID 自动跟踪与清理（v0.2.8）。
 - **侧边栏生词本面板**：开启后点击右侧信息栏的本插件图标即可显示生词本面板（仅本地生词表 / Zotero 笔记平台可用）。面板顶部支持「生词/术语」内容切换、「当前/全部」视图切换、隐藏释义、隐藏音标、放大/缩小字体、排序与批量操作；单词卡片支持点击跳转原文、编辑、删除与批量删除，且与本地 CSV / Zotero 笔记**双向同步**（v0.3.1 起；v0.3.2 新增术语库切换）。
 - **发音功能**（v0.3.4）：悬停翻译弹窗内新增发音按钮，点击播放当前单词发音；支持取词后自动播放发音、发音快捷键。音源采用**三级发音链**——当前词典源真人发音（跟随 Translate 插件词典源，如必应/有道/海词/剑桥）→ 有道 TTS 合成兜底 → Google TTS 最终兜底，任意来源加载失败自动切换下一级；
+---
+
+## 0.4.0 更新摘要
+
+- 翻译、词典、例句和原文链接缓存增加容量与过期边界，旧请求不会误删新请求或关闭新弹窗。
+- 生词本与术语库支持批量合并写入、批量删除及外部编辑保护；失败重试不再逐词整表重写。
+- PDF 单词与句子定位增加按页索引和二分查询，减少高亮与重复定位时的整页扫描。
+- 便签隐藏、面板刷新和后台重试降低空闲开销，并补齐 Reader 关闭、音频停止及多窗口快捷键清理。
+- 加强 CSV / JSON 损坏保护、云词本输入规范化、旧版 PDF.js 注释坐标兼容与回归测试。
+
 ---
 
 ## 📦 安装
@@ -406,15 +416,10 @@ zotero-hover-translate-eudic/
 │   ├── update_lemma_sources.py       # 锁定词形来源并准备构建输入
 │   ├── lemma_policy.py               # 词形归并与兼容策略
 │   ├── validate_lemma_dict.py        # 正式词库结构验证
-│   ├── crosscheck_ecdict.py          # ECDICT 独立来源交叉检查
 │   ├── lemma_probe.mjs               # 词形行为基线探测
 │   ├── dict_extract_test.js          # 词典释义与简译提取回归
 │   ├── runtime_regression_test.mjs   # 运行时与存储行为回归
-│   ├── deep_regression_test.mjs      # 并发、事务、状态机与空间索引深层回归
-│   ├── dict_e2e_haici.js             # 海词接口端到端探测
-│   ├── dict_e2e_collins.js           # 柯林斯接口端到端探测
-│   ├── lemmatize.py                  # 旧版词形预处理工具
-│   └── gen_icons.py                  # 图标生成
+│   └── deep_regression_test.mjs      # 并发、事务、状态机与空间索引深层回归
 ├── reports/lemma/                    # 词形来源差异、候选及校验报告
 ├── licenses/                         # 第三方许可证与数据使用条款
 ├── typings/                          # TypeScript 类型声明

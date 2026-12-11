@@ -82,8 +82,8 @@ const round2 = (x: number) => Math.round(x * 100) / 100;
 
 /** 可提取性：距上次复习 t 天后，回忆起的概率。 */
 export function retrievability(t: number, s: number): number {
-  if (s <= 0) return 0;
-  return Math.pow(1 + (FACTOR * t) / s, DECAY);
+  if (!Number.isFinite(t) || !Number.isFinite(s) || s <= 0) return 0;
+  return Math.pow(1 + (FACTOR * Math.max(0, t)) / s, DECAY);
 }
 
 /** 初始难度（按评分）。 */
@@ -147,9 +147,10 @@ export function nextForgetStability(d: number, s: number, r: number): number {
 
 /** 由稳定性 S 和目标留存率反推下次间隔（天，向上取整 ≥1）。 */
 export function nextInterval(s: number, desiredRetention: number): number {
-  const dr = clamp(desiredRetention, 0.1, 0.99);
+  if (!Number.isFinite(s) || s <= 0) return 1;
+  const dr = Number.isFinite(desiredRetention) ? clamp(desiredRetention, 0.1, 0.99) : 0.9;
   const ivl = (s / FACTOR) * (Math.pow(dr, 1 / DECAY) - 1);
-  return clamp(Math.round(ivl), 1, MAX_INTERVAL);
+  return Number.isFinite(ivl) ? clamp(Math.round(ivl), 1, MAX_INTERVAL) : 1;
 }
 
 /** 新词初始记忆状态（good 评分对应的初始稳定性/难度）。 */
@@ -195,8 +196,6 @@ export function splitSyllables(word: string): string[] {
   for (let k = 0; k < cores.length - 1; k++) {
     const c1 = cores[k];
     const c2 = cores[k + 1];
-    // 中间辅音串 [midStart, c2)
-    const midStart = c1;
     // 找到第一个元音核心的结束位置
     let e1 = c1;
     while (e1 < w.length && isVowel(w[e1])) e1++;
@@ -306,9 +305,13 @@ export function buildQueue(
   const news: QueueItem[] = [];
 
   for (const w of words) {
-    const key = w.word.toLowerCase();
+    const key = String(w.word || "").trim().toLowerCase();
     const m = memory.words[key];
-    if (m && m.state !== "new" && m.due <= today) {
+    const validState = m?.state === "learning" || m?.state === "review";
+    const due = typeof m?.due === "string" && /^\d{4}-\d{2}-\d{2}$/.test(m.due)
+      ? m.due
+      : today;
+    if (m && validState && due <= today) {
       reviews.push({
         ...w,
         sentenceSource: source,
@@ -317,7 +320,7 @@ export function buildQueue(
         ctx: m.ctx,
         ctxHit: m.ctxHit,
       });
-    } else if (!m || m.state === "new") {
+    } else if (!m || !validState) {
       news.push({
         ...w,
         sentenceSource: source,
@@ -330,9 +333,11 @@ export function buildQueue(
   }
 
   // 新词数上限
-  const newLimited = news.slice(0, Math.max(0, prefs.dailyNew));
+  const finiteLimit = (value: number, fallback: number) =>
+    Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
+  const newLimited = news.slice(0, finiteLimit(prefs.dailyNew, 20));
   // 复习上限（Anki 式：仅截断复习队列，超出顺延）
-  const reviewLimited = reviews.slice(0, Math.max(0, prefs.dailyLimit));
+  const reviewLimited = reviews.slice(0, finiteLimit(prefs.dailyLimit, 50));
 
   const order = prefs.order || "reviewFirst";
 
@@ -369,9 +374,32 @@ function applyGrade(
   memory: ReciteMemory,
   prefs: ReturnType<typeof readRecitePrefs>,
 ): WordMemory {
-  const key = word.toLowerCase();
+  const key = String(word || "").trim().toLowerCase();
+  if (!key) throw new Error("Cannot grade an empty word");
   const m = memory.words[key] ?? initWordMemory();
+  // 兼容字段缺失/损坏的旧记录，避免 NaN 扩散到间隔、统计和到期日。
+  if (m.state !== "new" && m.state !== "learning" && m.state !== "review") m.state = "new";
+  m.s = Number.isFinite(m.s) && m.s >= 0 ? m.s : 0;
+  m.d = Number.isFinite(m.d) ? clamp(m.d, 1, 10) : 5;
+  m.reps = Number.isFinite(m.reps) ? Math.max(0, Math.floor(m.reps)) : 0;
+  m.lapses = Number.isFinite(m.lapses) ? Math.max(0, Math.floor(m.lapses)) : 0;
+  if (m.lastRating !== "again" && m.lastRating !== "hard" && m.lastRating !== "good") m.lastRating = null;
+  if (typeof m.due !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(m.due)) m.due = localDate();
   memory.words[key] = m;
+  memory.stats ||= {
+    streak: 0,
+    lastStudyDay: "",
+    todayCount: 0,
+    todayScores: { good: 0, hard: 0, again: 0 },
+  };
+  memory.stats.todayScores ||= { good: 0, hard: 0, again: 0 };
+  memory.stats.streak = Number.isFinite(memory.stats.streak) ? memory.stats.streak : 0;
+  memory.stats.lastStudyDay = typeof memory.stats.lastStudyDay === "string" ? memory.stats.lastStudyDay : "";
+  memory.stats.todayCount = Number.isFinite(memory.stats.todayCount) ? memory.stats.todayCount : 0;
+  for (const ratingKey of ["good", "hard", "again"] as const) {
+    const value = memory.stats.todayScores[ratingKey];
+    memory.stats.todayScores[ratingKey] = Number.isFinite(value) ? value : 0;
+  }
 
   // 该词今天是否第一次评分 / 上次评分（用于今日已背、今日评分统计的跨会话去重）
   const today = localDate();

@@ -3,6 +3,10 @@
     "hover-translate-eudic@zotero-plugins.dev": {
       "updates": [
         {
+          "version": "0.4.0",
+          "update_link": "https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases/download/v0.4.0/hover-translate-eudic.xpi"
+        },
+        {
           "version": "0.3.13",
           "update_link": "https://github.com/SHANGKAIJIE/zotero-hover-translate-eudic/releases/download/v0.3.13/hover-translate-eudic.xpi"
         },

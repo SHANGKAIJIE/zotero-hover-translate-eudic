@@ -34,8 +34,11 @@ export function parseKeybinding(input: string): Keybinding | null {
     .filter(Boolean);
   if (parts.length === 0) return null;
   const key = parts[parts.length - 1];
-  if (!key || ["Shift", "Ctrl", "Alt", "Meta"].includes(key)) return null;
-  const mods = new Set(parts.slice(0, -1).map((p) => p.toLowerCase()));
+  const modifierNames = new Set(["shift", "ctrl", "control", "alt", "option", "meta", "cmd", "command"]);
+  if (!key || modifierNames.has(key.toLowerCase())) return null;
+  const rawMods = parts.slice(0, -1).map((p) => p.toLowerCase());
+  if (rawMods.some((mod) => !modifierNames.has(mod))) return null;
+  const mods = new Set(rawMods);
   return {
     key,
     shift: mods.has("shift"),
@@ -69,7 +72,7 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
       ? (target as Element)
       : null;
   return !!element?.closest(
-    'input, textarea, select, [contenteditable=""], [contenteditable="true"]',
+    'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
   );
 }
 
@@ -103,6 +106,8 @@ export function installAddWordShortcut(win: Window): () => void {
       if (!kb || !matchesKeybinding(ev, kb)) return;
       if (isEditableEventTarget(ev.target)) return; // typing in inputs
       if (!activeBtn || !activeBtn.isConnected) return; // popup gone
+      const buttonWin = activeBtn.ownerDocument?.defaultView;
+      if (buttonWin && buttonWin !== win) return; // another Reader window
       ev.preventDefault();
       ev.stopPropagation();
       activeBtn.click();

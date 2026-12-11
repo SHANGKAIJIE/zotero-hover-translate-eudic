@@ -9,7 +9,8 @@ export function getAllReaders(): _ZoteroTypes.ReaderInstance[] {
   if (!R) return [];
   if (typeof R.getReaders === "function") {
     try {
-      return R.getReaders() || [];
+      const readers = R.getReaders();
+      return Array.isArray(readers) ? readers : [];
     } catch {
       /* fall through */
     }
@@ -55,7 +56,8 @@ export function getReaderInnerWindow(
     return r._iframeWindow;
   }
   const iframe = r._iframe as HTMLIFrameElement | undefined;
-  return iframe?.contentWindow || undefined;
+  const win = iframe?.contentWindow;
+  return win && win.document ? win : undefined;
 }
 
 /**

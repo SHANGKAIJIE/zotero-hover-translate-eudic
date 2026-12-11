@@ -158,7 +158,39 @@ interface DictSentence {
   en: string;
   cn: string;
 }
-const dictSentenceCache = new Map<string, DictSentence | null>(); // null=负缓存（已查过但无例句）
+const dictSentenceCache = new Map<string, DictSentence | null>();
+const DICT_SENTENCE_CACHE_LIMIT = 256;
+const DICT_SENTENCE_NEGATIVE_TTL_MS = 60_000;
+const dictSentenceNegativeAt = new Map<string, number>();
+
+function readDictSentenceCache(key: string): { hit: boolean; value: DictSentence | null } {
+  if (!dictSentenceCache.has(key)) return { hit: false, value: null };
+  const value = dictSentenceCache.get(key) ?? null;
+  if (!value) {
+    const at = dictSentenceNegativeAt.get(key) || 0;
+    if (Date.now() - at >= DICT_SENTENCE_NEGATIVE_TTL_MS) {
+      dictSentenceCache.delete(key);
+      dictSentenceNegativeAt.delete(key);
+      return { hit: false, value: null };
+    }
+  }
+  // 有界 LRU：命中后移到末尾；无例句只短期缓存，网络恢复后允许重试。
+  dictSentenceCache.delete(key);
+  dictSentenceCache.set(key, value);
+  return { hit: true, value };
+}
+function writeDictSentenceCache(key: string, value: DictSentence | null): void {
+  dictSentenceCache.delete(key);
+  dictSentenceCache.set(key, value);
+  if (value) dictSentenceNegativeAt.delete(key);
+  else dictSentenceNegativeAt.set(key, Date.now());
+  while (dictSentenceCache.size > DICT_SENTENCE_CACHE_LIMIT) {
+    const oldest = dictSentenceCache.keys().next().value;
+    if (oldest === undefined) break;
+    dictSentenceCache.delete(oldest);
+    dictSentenceNegativeAt.delete(oldest);
+  }
+}
 /** 词 → 进行中的查询 Promise（防同一词并发重复请求）。 */
 const dictSentencePending = new Map<string, Promise<DictSentence | null>>();
 
@@ -250,10 +282,13 @@ function dictSentenceSource(): "bing" | "youdao" {
  * Promise 永不 settle（表现为例句区一直「查询中」）。底层请求最终自行结束。
  */
 function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
-  return Promise.race([
-    p,
-    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(fallback), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
 }
 
 const DICT_FETCH_TIMEOUT_MS = 8000;
@@ -356,17 +391,37 @@ async function translateSentence(text: string): Promise<string> {
 
 /** 原文例句（ctx）的中文译文缓存：文本 → 译文。 */
 const originalCnCache = new Map<string, string>();
+const ORIGINAL_CN_CACHE_LIMIT = 256;
 const originalCnPending = new Map<string, Promise<string>>();
+
+function readOriginalCn(text: string): string | undefined {
+  const hit = originalCnCache.get(text);
+  if (hit === undefined) return undefined;
+  originalCnCache.delete(text);
+  originalCnCache.set(text, hit);
+  return hit;
+}
+function writeOriginalCn(text: string, cn: string): void {
+  // 空串通常代表翻译源不可用，不能永久负缓存；下一轮翻面允许重试。
+  if (!cn) return;
+  originalCnCache.delete(text);
+  originalCnCache.set(text, cn);
+  while (originalCnCache.size > ORIGINAL_CN_CACHE_LIMIT) {
+    const oldest = originalCnCache.keys().next().value;
+    if (oldest === undefined) break;
+    originalCnCache.delete(oldest);
+  }
+}
 
 /** 翻译原文例句为中文；缓存与 in-flight Promise 去重，预翻译和翻面共享同一请求。 */
 function fetchOriginalCn(text: string): Promise<string> {
-  const hit = originalCnCache.get(text);
+  const hit = readOriginalCn(text);
   if (hit !== undefined) return Promise.resolve(hit);
   const running = originalCnPending.get(text);
   if (running) return running;
   const p = translateSentence(text)
     .then((cn) => {
-      originalCnCache.set(text, cn);
+      writeOriginalCn(text, cn);
       return cn;
     })
     .finally(() => {
@@ -388,8 +443,9 @@ export async function fetchDictSentence(
 ): Promise<DictSentence | null> {
   const src = dictSentenceSource();
   // 缓存 key 带 source 前缀：切换「词典例句」来源后 key 变化，立即重新查询（无需重启）
-  const key = `${src}:${word.toLowerCase()}`;
-  if (dictSentenceCache.has(key)) return dictSentenceCache.get(key) ?? null;
+  const key = `${src}:${word.trim().toLowerCase()}`;
+  const cached = readDictSentenceCache(key);
+  if (cached.hit) return cached.value;
   const running = dictSentencePending.get(key);
   if (running) return running;
   const p = (async () => {
@@ -416,7 +472,7 @@ export async function fetchDictSentence(
         /* ignore */
       }
     }
-    dictSentenceCache.set(key, found); // found 为 null 时即负缓存
+    writeDictSentenceCache(key, found);
     try {
       Zotero.debug(
         found
@@ -614,6 +670,7 @@ function buildOverlay(
   };
   // 每个词条的最终评分（按词小写为键，去重：重复评分/返回重评时先撤销旧计数）
   const graded = new Map<string, ReciteRating>();
+  let gradeSaveWarningShown = false;
   // 每个词本次会话已重现次数（限制重现上限，避免无限循环）
   const sessionReps = new Map<string, number>();
   // 已「背完」的词（本次不再重现、最终确定评分）——进度条/已背计数用
@@ -1121,7 +1178,7 @@ function buildOverlay(
     fillOriginalSentence(text, word, undefined, hitWord);
     void fetchOriginalCn(text).then((cn) => {
       if (!cn || finished || closed) return;
-      if (queue[idx]?.word.toLowerCase() === word.toLowerCase()) {
+      if (queue[idx]?.word.trim().toLowerCase() === word.trim().toLowerCase()) {
         fillOriginalSentence(text, word, cn, hitWord);
       }
     });
@@ -1139,15 +1196,15 @@ function buildOverlay(
     sentenceEl.textContent = "";
     sentenceEl.style.display = "none";
     if (!prefs.showSentence) return; // 「显示例句」关闭 → 不渲染例句区
-    const wordKey = item.word.toLowerCase();
+    const wordKey = item.word.trim().toLowerCase();
 
     // 词典例句查询/渲染（缓存优先含负缓存，无则现查；失败回退原文）
     const renderDict = () => {
       const cacheKey = `${dictSentenceSource()}:${wordKey}`;
-      if (dictSentenceCache.has(cacheKey)) {
-        const cached = dictSentenceCache.get(cacheKey);
-        if (cached) {
-          fillDictSentence(cached, item.word);
+      const cached = readDictSentenceCache(cacheKey);
+      if (cached.hit) {
+        if (cached.value) {
+          fillDictSentence(cached.value, item.word);
         } else if (item.ctx) {
           // 负缓存：已知无词典例句，直接回退原文，不再重复请求
           fillOriginalWithCn(item.ctx, item.word, item.ctxHit);
@@ -1157,7 +1214,7 @@ function buildOverlay(
       sentenceEl.textContent = "例句查询中…";
       sentenceEl.style.display = "block";
       void fetchDictSentence(item.word).then((ds) => {
-        const still = !finished && !closed && queue[idx]?.word.toLowerCase() === wordKey;
+        const still = !finished && !closed && queue[idx]?.word.trim().toLowerCase() === wordKey;
         if (!still) return;
         if (ds) {
           fillDictSentence(ds, item.word);
@@ -1353,9 +1410,9 @@ function buildOverlay(
     const stillCurrent = () =>
       !closed && epoch === speechEpoch && queue[idx] === item;
     const speakDict = () => {
-      const cached = dictSentenceCache.get(
-        `${dictSentenceSource()}:${item.word.toLowerCase()}`,
-      );
+      const cached = readDictSentenceCache(
+        `${dictSentenceSource()}:${item.word.trim().toLowerCase()}`,
+      ).value;
       if (cached) {
         if (stillCurrent()) void speakText(cached.en, epoch);
         return;
@@ -1379,7 +1436,7 @@ function buildOverlay(
   function commitRating(rating: ReciteRating): void {
     const item = queue[idx];
     if (!item) return;
-    const key = item.word.toLowerCase();
+    const key = item.word.trim().toLowerCase();
     const prev = graded.get(key);
     if (prev) counters[prev] -= 1;
     counters[rating] += 1;
@@ -1387,6 +1444,12 @@ function buildOverlay(
     void grade(item.word, rating, memory, prefs).catch((e) => {
       try {
         Zotero.debug(`[recite] save grade failed: ${e?.message || e}`);
+        if (!gradeSaveWarningShown) {
+          gradeSaveWarningShown = true;
+          Zotero.getMainWindow()?.alert?.(
+            "本次评分未能保存。请检查背诵记忆文件是否损坏或不可写，再重新评分。",
+          );
+        }
       } catch {
         /* ignore */
       }
@@ -1413,7 +1476,7 @@ function buildOverlay(
     // 忘记隔 2 个词后再现（快），模糊隔 5 个词后再现（中）；每个词本次最多重现 2 次。
     let willReappear = false;
     if (finalRating === "again" || finalRating === "hard") {
-      const key = item.word.toLowerCase();
+      const key = item.word.trim().toLowerCase();
       const reps = sessionReps.get(key) ?? 0;
       if (reps < 2) {
         sessionReps.set(key, reps + 1);
@@ -1426,7 +1489,7 @@ function buildOverlay(
 
     // 不再重现 = 本次已背完，才计入「已背」与进度条
     if (!willReappear) {
-      completed.add(item.word.toLowerCase());
+      completed.add(item.word.trim().toLowerCase());
     }
 
     if (idx >= queue.length - 1) {
@@ -1492,7 +1555,7 @@ function buildOverlay(
     // 导航离开视为「背完」，一并计入已背/进度（不重现）
     if (pendingRating) {
       commitRating(pendingRating);
-      completed.add(queue[idx].word.toLowerCase());
+      completed.add(queue[idx].word.trim().toLowerCase());
     }
     idx = next;
     pendingRating = null;

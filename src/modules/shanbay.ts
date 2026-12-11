@@ -38,7 +38,7 @@ export class ShanbayClient {
   }
 
   setToken(token: string) {
-    this.token = token;
+    this.token = (token || "").trim();
   }
 
   // ---- Auth ----
@@ -142,11 +142,13 @@ export class ShanbayClient {
   // ---- Add word ----
 
   async addWord(word: string): Promise<{ success: boolean; message: string }> {
+    const normalizedWord = (word || "").trim();
+    if (!normalizedWord) return { success: false, message: "Empty word" };
     try {
       // Step 1: lookup vocab_id
-      const vocabId = await this.lookupWord(word);
+      const vocabId = await this.lookupWord(normalizedWord);
       if (!vocabId) {
-        return { success: false, message: `"${word}" is not in Shanbay database` };
+        return { success: false, message: `"${normalizedWord}" is not in Shanbay database` };
       }
 
       // Step 2: add to wordbook
@@ -269,23 +271,13 @@ export class ShanbayClient {
         })).filter((e: EudicWordEntry) => e.word);
       }
 
-      // Already parsed JSON — check for word arrays
-      if (Array.isArray(enc)) {
-        return enc.map((item: any) => ({
-          word: item.content || item.word || "",
+      // Already parsed JSON — use the same defensive normalization as decoded text.
+      if (typeof enc === "object") {
+        return parseExportResponse(JSON.stringify(enc)).map((item) => ({
+          word: item.content,
           phon: "",
-          exp: item.definition || "",
-        })).filter((e: EudicWordEntry) => e.word);
-      }
-
-      // Nested data
-      const items = enc.items || enc.words || enc.data || [];
-      if (Array.isArray(items)) {
-        return items.map((item: any) => ({
-          word: item.content || item.word || "",
-          phon: "",
-          exp: item.definition || "",
-        })).filter((e: EudicWordEntry) => e.word);
+          exp: "",
+        }));
       }
     } catch (e: any) {
       try {

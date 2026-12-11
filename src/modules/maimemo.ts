@@ -84,7 +84,7 @@ export class MaimemoClient {
   }
 
   setToken(token: string) {
-    this.token = token;
+    this.token = (token || "").trim();
   }
 
   /** Wait if any rate limit window would be exceeded. */
@@ -286,6 +286,8 @@ export class MaimemoClient {
     word: string,
     notepadId?: string,
   ): Promise<{ success: boolean; message: string }> {
+    const normalizedWord = (word || "").trim();
+    if (!normalizedWord) return { success: false, message: "Empty word" };
     if (!notepadId) return { success: false, message: "No notepad selected" };
     return enqueueNotepadMutation(notepadId, async () => {
       try {
@@ -313,13 +315,13 @@ export class MaimemoClient {
           .filter((line: string) => line !== "" && line !== "//");
         if (
           existingWords.some(
-            (w: string) => w.toLowerCase() === word.toLowerCase(),
+            (w: string) => w.toLowerCase() === normalizedWord.toLowerCase(),
           )
         ) {
           return { success: true, message: "Word already exists" };
         }
         // 先构造新内容，POST 成功后再提交到缓存；失败时缓存保持可重试状态。
-        const newContent = cached.content + "\n" + word;
+        const newContent = cached.content + "\n" + normalizedWord;
         await this.request("POST", `/open/api/v1/notepads/${notepadId}`, {
           notepad: {
             status: cached.status,

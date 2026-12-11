@@ -162,46 +162,80 @@ function emptyMemory(): ReciteMemory {
   };
 }
 
-/** 读取记忆；文件不存在或损坏时返回空记忆（不抛错）。 */
-export async function loadMemory(): Promise<ReciteMemory> {
-  const file = getMemoryFile();
-  if (!file.exists()) return emptyMemory();
+interface MemorySnapshot { memory: ReciteMemory; signature: string }
+const memorySnapshots = new Map<string, MemorySnapshot>();
+
+function cloneMemory(memory: ReciteMemory): ReciteMemory {
+  return JSON.parse(JSON.stringify(memory)) as ReciteMemory;
+}
+function memoryFileKey(file: any): string {
+  return String(file?.path || file?.nativePath || "default");
+}
+function memoryFileSignature(file: any): string | null {
   try {
-    const raw = String((await Zotero.File.getContentsAsync(file)) || "");
-    const parsed = JSON.parse(raw) as ReciteMemory;
-    if (!parsed || typeof parsed !== "object" || !parsed.words) {
-      return emptyMemory();
-    }
-    parsed.stats = parsed.stats || { streak: 0, lastStudyDay: "" };
-    if (typeof parsed.stats.todayCount !== "number")
-      parsed.stats.todayCount = 0;
-    parsed.stats.todayScores = parsed.stats.todayScores || {
-      good: 0,
-      hard: 0,
-      again: 0,
-    };
-    return parsed;
-  } catch (e: any) {
-    try {
-      Zotero.debug(
-        `[hover-translate-eudic/recite] loadMemory error: ${e?.message || e}`,
-      );
-    } catch {
-      /* ignore */
-    }
-    return emptyMemory();
+    if (!file.exists()) return "missing";
+    const mtime = Number(file.lastModifiedTime);
+    const size = Number(file.fileSize);
+    if (!Number.isFinite(mtime) || !Number.isFinite(size)) return null;
+    return `${mtime}:${size}`;
+  } catch { return null; }
+}
+function normalizeMemory(parsed: any): ReciteMemory {
+  if (!parsed || typeof parsed !== "object" || !parsed.words || typeof parsed.words !== "object" || Array.isArray(parsed.words)) {
+    throw new Error("Invalid recite memory structure");
   }
+  const memory = emptyMemory();
+  memory.version = Number(parsed.version) || 1;
+  memory.words = parsed.words;
+  const stats = parsed.stats && typeof parsed.stats === "object" ? parsed.stats : {};
+  memory.stats.streak = Number.isFinite(stats.streak) ? stats.streak : 0;
+  memory.stats.lastStudyDay = typeof stats.lastStudyDay === "string" ? stats.lastStudyDay : "";
+  memory.stats.todayCount = Number.isFinite(stats.todayCount) ? stats.todayCount : 0;
+  for (const rating of ["good", "hard", "again"] as const) {
+    const value = stats.todayScores?.[rating];
+    memory.stats.todayScores[rating] = Number.isFinite(value) ? value : 0;
+  }
+  if (typeof stats.lastRemindDay === "string") memory.stats.lastRemindDay = stats.lastRemindDay;
+  return memory;
 }
 
-/** 写入记忆（UTF-8 无 BOM，JSON 美化 2 空格）。 */
+/** 严格读取：不存在返回空记忆；存在但损坏/不可读必须抛错，禁止事务覆盖。 */
+async function loadMemoryStrictUnlocked(): Promise<ReciteMemory> {
+  const file = getMemoryFile();
+  const key = memoryFileKey(file);
+  const signature = memoryFileSignature(file);
+  const cached = memorySnapshots.get(key);
+  if (cached && signature && cached.signature === signature) return cloneMemory(cached.memory);
+  if (!file.exists()) return emptyMemory();
+  const raw = String((await Zotero.File.getContentsAsync(file)) || "");
+  const memory = normalizeMemory(JSON.parse(raw));
+  const nextSignature = memoryFileSignature(file);
+  if (nextSignature) memorySnapshots.set(key, { memory: cloneMemory(memory), signature: nextSignature });
+  return memory;
+}
+
+/** 写入记忆并刷新快照（UTF-8 无 BOM，JSON 美化 2 空格）。 */
 async function writeMemory(m: ReciteMemory): Promise<void> {
   const file = getMemoryFile();
   await Zotero.File.putContentsAsync(file, JSON.stringify(m, null, 2), "UTF-8");
+  const signature = memoryFileSignature(file);
+  if (signature) memorySnapshots.set(memoryFileKey(file), { memory: cloneMemory(m), signature });
 }
 
 // 所有“读取最新文件 → 修改 → 保存”共用一条队列，避免评分、例句上下文和
 // 删除记忆并发时用各自的旧快照互相覆盖。失败不会卡住后续操作。
 let memoryMutationQueue: Promise<void> = Promise.resolve();
+
+/** 界面读取允许损坏文件显示空态，但不能把这个空态用于后续覆盖写入。 */
+export async function loadMemory(): Promise<ReciteMemory> {
+  await memoryMutationQueue.catch(() => undefined);
+  try {
+    return await loadMemoryStrictUnlocked();
+  } catch (e: any) {
+    try { Zotero.debug(`[hover-translate-eudic/recite] loadMemory error: ${e?.message || e}`); } catch { /* ignore */ }
+    return emptyMemory();
+  }
+}
 
 /**
  * 串行修改最新记忆。mutator 返回 false 时跳过写盘，其余情况保存。
@@ -211,7 +245,7 @@ export async function mutateMemory(
   mutator: (memory: ReciteMemory) => void | boolean | Promise<void | boolean>,
 ): Promise<void> {
   const operation = memoryMutationQueue.then(async () => {
-    const memory = await loadMemory();
+    const memory = await loadMemoryStrictUnlocked();
     const shouldSave = await mutator(memory);
     if (shouldSave !== false) await writeMemory(memory);
   });
@@ -221,17 +255,28 @@ export async function mutateMemory(
 
 /** 删除某个词条的背诵记忆（生词本删除词条时同步调用，避免重新添加时恢复旧状态）。 */
 export async function forgetWord(word: string): Promise<void> {
-  const key = word.trim().toLowerCase();
-  if (!key) return;
-  await mutateMemory((m) => {
-    if (!(key in m.words)) return false;
-    delete m.words[key];
-    return true;
+  return forgetWords([word]);
+}
+
+/** 批量删除背诵记忆；整批最多写盘一次。 */
+export async function forgetWords(words: string[]): Promise<void> {
+  const keys = new Set(words.map((word) => String(word || "").trim().toLowerCase()).filter(Boolean));
+  if (!keys.size) return;
+  await mutateMemory((memory) => {
+    let changed = false;
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(memory.words, key)) {
+        delete memory.words[key];
+        changed = true;
+      }
+    }
+    return changed;
   });
 }
 
 /** 备份当前记忆为 .bak（覆盖式）。 */
 export async function backupMemory(): Promise<void> {
+  await memoryMutationQueue.catch(() => undefined);
   const src = getMemoryFile();
   if (!src.exists()) return;
   const raw = String((await Zotero.File.getContentsAsync(src)) || "");
@@ -267,7 +312,8 @@ export async function setWordCtx(
   const text = (ctx || "").trim().replace(/\s+/g, " ");
   const hit = (hitWord || "").trim().replace(/\s+/g, " ");
   if (!text) return;
-  const key = word.toLowerCase();
+  const key = word.trim().toLowerCase();
+  if (!key) return;
   try {
     await mutateMemory((memory) => {
       const m = memory.words[key] ?? initWordMemory();

@@ -133,6 +133,8 @@ async function onStartup() {
         } catch {
           /* ignore */
         }
+      }).catch((e) => {
+        try { Zotero.debug(`[hover-translate-eudic] retryFailed error: ${String(e)}`); } catch { /* ignore */ }
       });
       // 注释独立补全：扫描所有含离线提示标记的注释（与笔记状态解耦，
       // 即使笔记中该词已完成或生词本不在 Zotero 平台也能补全）
@@ -144,6 +146,8 @@ async function onStartup() {
         } catch {
           /* ignore */
         }
+      }).catch((e) => {
+        try { Zotero.debug(`[hover-translate-eudic] annotationRetryFailed error: ${String(e)}`); } catch { /* ignore */ }
       });
       // 本地生词表补全：重试 exp 为空且 tries<3 的行（与笔记/注释解耦）
       void retryFailedLocalWords().then((count) => {
@@ -154,6 +158,8 @@ async function onStartup() {
         } catch {
           /* ignore */
         }
+      }).catch((e) => {
+        try { Zotero.debug(`[hover-translate-eudic] localRetryFailed error: ${String(e)}`); } catch { /* ignore */ }
       });
     };
     retryTimer = setTimeout(() => runRetry(), 3000);

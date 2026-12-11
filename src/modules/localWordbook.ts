@@ -75,7 +75,9 @@ function getWordbookFile(): any {
 
 /**
  * Read the full content of a file as a UTF-8 string.
- * Returns empty string if file doesn't exist or can't be read.
+ * Returns empty string only if the file doesn't exist or is genuinely empty.
+ * Read failures are surfaced to callers so an unreadable existing wordbook can
+ * never be mistaken for a new file and overwritten by addWord.
  *
  * 统一剥离 UTF-8 BOM（\uFEFF），保证后续解析（header 识别、CSV 拆分）
  * 不受 BOM 干扰；写入侧再统一补回 BOM。
@@ -90,16 +92,24 @@ async function readContent(file: any): Promise<string> {
     );
   } catch {
     // Fallback: synchronous stream read
+    let istream: any = null;
     try {
-      const istream = (Components as any).classes[
+      istream = (Components as any).classes[
         "@mozilla.org/network/file-input-stream;1"
       ].createInstance((Components as any).interfaces.nsIFileInputStream);
       istream.init(file, 0x01, 0o444, 0);
       const content = (Zotero.File.getContents(istream) as string) || "";
-      istream.close();
       return mergeQuotedNewlines(stripBom(content));
-    } catch {
-      return "";
+    } catch (e: any) {
+      throw new Error(
+        `Unable to read local wordbook: ${e?.message || String(e)}`,
+      );
+    } finally {
+      try {
+        istream?.close();
+      } catch {
+        /* ignore close failure */
+      }
     }
   }
 }
@@ -257,6 +267,64 @@ function splitCsvLine(line: string): string[] {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Shared row patching                                                */
+/* ------------------------------------------------------------------ */
+
+interface WordPatch {
+  phon?: string;
+  exp?: string;
+  status?: string;
+  tries?: number;
+  src?: string;
+}
+
+/** Apply patches in memory; the caller decides when to persist once. */
+function applyWordPatches(
+  content: string,
+  patches: Map<string, WordPatch>,
+  shouldPatch?: (columns: string[]) => boolean,
+): { content: string; matched: Set<string>; changed: boolean } {
+  const lines = splitCsvRecords(content);
+  const matched = new Set<string>();
+  let changed = false;
+  const newLines = lines.map((line, idx) => {
+    if (idx === 0 && isHeaderLine(line)) return line;
+    const cols = splitCsvLine(line);
+    const key = String(cols[0] || "")
+      .trim()
+      .toLowerCase();
+    const patch = patches.get(key);
+    if (!key || !patch || (shouldPatch && !shouldPatch(cols))) return line;
+    matched.add(key);
+    const curStatus = String(cols[4] || "").trim();
+    const curTries = Number.parseInt(String(cols[5] || "0"), 10) || 0;
+    const status = patch.status !== undefined ? patch.status : curStatus;
+    const tries = patch.tries !== undefined ? patch.tries : curTries;
+    const newCols = [
+      esc(cols[0] || ""),
+      esc(
+        patch.phon !== undefined ? flattenText(patch.phon) : cols[1] || "",
+      ),
+      esc(patch.exp !== undefined ? flattenText(patch.exp) : cols[2] || ""),
+      esc(cols[3] || ""),
+      esc(status),
+      tries ? String(tries) : "",
+      esc(
+        patch.src !== undefined
+          ? flattenText(patch.src)
+          : cols[6] !== undefined
+            ? String(cols[6] || "").trim()
+            : "",
+      ),
+    ];
+    const next = newCols.join(",");
+    if (next !== line) changed = true;
+    return next;
+  });
+  return { content: newLines.join("\n"), matched, changed };
+}
+
+/* ------------------------------------------------------------------ */
 /*  Serialized mutations + content cache                              */
 /* ------------------------------------------------------------------ */
 
@@ -351,13 +419,43 @@ export async function addWord(params: {
   return enqueueMutation(async () => {
     try {
       const file = getWordbookFile();
+      const normalizedWord = flattenText(params.word);
+      if (!normalizedWord) return false;
+      const wordKey = normalizedWord.toLowerCase();
       const snapshot = await readSnapshot(file);
       let content = snapshot.content;
       // 复制集合，缓存不会因后续失败写入而被污染。
       const existing = new Set(snapshot.words);
 
-      if (existing.has(params.word.toLowerCase())) {
-        return true; // already present, not an error
+      if (existing.has(wordKey)) {
+        const recoveredExp = flattenText(params.exp);
+        if (!recoveredExp) return true; // already present, not an error
+        // 离线时可能已保存一行空释义。联网后再次添加同一词，应升级这条
+        // 失败记录，而不是直接返回成功却永久保留空释义。
+        const patch = new Map<string, WordPatch>([
+          [
+            wordKey,
+            {
+              phon: params.phon !== undefined ? params.phon : undefined,
+              exp: recoveredExp,
+              status: params.status === "failed" ? "failed" : "",
+              tries: params.status === "failed" ? Math.max(1, Number(params.tries) || 1) : 0,
+              src: params.src !== undefined ? params.src : undefined,
+            },
+          ],
+        ]);
+        const patched = applyWordPatches(
+          content,
+          patch,
+          (cols) =>
+            !String(cols[2] || "").trim() ||
+            String(cols[4] || "").trim() === "failed",
+        );
+        if (!patched.changed) return true;
+        const recoveredContent = "\uFEFF" + patched.content;
+        await Zotero.File.putContentsAsync(file, recoveredContent, "UTF-8");
+        cacheSnapshot(file, patched.content, existing);
+        return true;
       }
 
       const add_time = new Date().toISOString().replace("T", " ").slice(0, 19);
@@ -365,7 +463,7 @@ export async function addWord(params: {
       const tries =
         params.status === "failed" ? Math.max(1, Number(params.tries) || 1) : 0;
       const row = [
-        esc(flattenText(params.word)),
+        esc(normalizedWord),
         esc(flattenText(params.phon)),
         esc(flattenText(params.exp)),
         esc(add_time),
@@ -404,14 +502,14 @@ export async function addWord(params: {
       content += line + "\n";
 
       await Zotero.File.putContentsAsync(file, content, "UTF-8");
-      existing.add(params.word.toLowerCase());
+      existing.add(wordKey);
       cacheSnapshot(file, content.replace(/^\uFEFF/, ""), existing);
       Zotero.debug(
-        `[hover-translate-eudic/local] saved word: "${params.word}" (status=${status || "ok"})`,
+        `[hover-translate-eudic/local] saved word: "${normalizedWord}" (status=${status || "ok"})`,
       );
       // 翻译失败（如离线）时弹窗提醒，联网重启后 Zotero 会自动重试补全
       if (status === "failed") {
-        localNotify(`已添加，联网重启后自动重试补全：${params.word}`);
+        localNotify(`已添加，联网重启后自动重试补全：${normalizedWord}`);
       }
       return true;
     } catch (e: any) {
@@ -439,6 +537,8 @@ export async function getWords(): Promise<
     src: string;
   }[]
 > {
+  // 与写事务对齐，避免在 putContentsAsync 进行中读到半份内容或旧快照。
+  await mutationQueue;
   const file = getWordbookFile();
   const content = (await readSnapshot(file)).content;
   if (!content) return [];
@@ -493,75 +593,6 @@ function localNotify(message: string): void {
 }
 
 /**
- * 更新 CSV 中某单词所在行（重试成功后回填 phon/exp，或失败后累加 tries）。
- * 按大小写不敏感匹配 word；未找到返回 false。
- */
-async function updateWord(
-  word: string,
-  patch: {
-    phon?: string;
-    exp?: string;
-    status?: string;
-    tries?: number;
-    src?: string;
-  },
-): Promise<boolean> {
-  return enqueueMutation(async () => {
-    try {
-      const file = getWordbookFile();
-      snapshotCache.delete(fileKey(file));
-      const content = await readContent(file);
-      if (!content) return false;
-
-      const lines = splitCsvRecords(content);
-      const target = String(word || "").toLowerCase();
-      let changed = false;
-
-      const newLines = lines.map((line, idx) => {
-        if (idx === 0 && isHeaderLine(line)) return line; // 表头保留
-        const cols = splitCsvLine(line);
-        const w = (cols[0] || "").trim().toLowerCase();
-        if (!w || w !== target) return line;
-        changed = true;
-        const curStatus = String(cols[4] || "").trim();
-        const curTries = Number.parseInt(String(cols[5] || "0"), 10) || 0;
-        const status = patch.status !== undefined ? patch.status : curStatus;
-        const tries = patch.tries !== undefined ? patch.tries : curTries;
-        const newCols = [
-          esc(cols[0] || ""),
-          esc(
-            patch.phon !== undefined ? flattenText(patch.phon) : cols[1] || "",
-          ),
-          esc(patch.exp !== undefined ? flattenText(patch.exp) : cols[2] || ""),
-          esc(cols[3] || ""), // add_time 保持
-          esc(status),
-          tries ? String(tries) : "",
-          esc(
-            patch.src !== undefined
-              ? flattenText(patch.src)
-              : cols[6] !== undefined
-                ? (cols[6] || "").trim()
-                : "",
-          ),
-        ];
-        return newCols.join(",");
-      });
-
-      if (!changed) return false;
-      // 保持 BOM 前缀
-      const out = "\uFEFF" + newLines.join("\n");
-      await Zotero.File.putContentsAsync(file, out, "UTF-8");
-      return true;
-    } catch (e: any) {
-      Zotero.debug(
-        `[hover-translate-eudic/local] updateWord error: ${e?.message || e}`,
-      );
-      return false;
-    }
-  });
-}
-
-/**
  * 按数据行索引更新 CSV 词条（生词本面板编辑用）。
  * index 为 getWords() 返回数组的下标（0-based，不含表头行）。
  * 仅当 patch 字段与现值不同时才重写文件。
@@ -593,22 +624,59 @@ export async function updateWordByIndex(
       if (index < 0 || index >= dataLines.length) return false;
       const target = dataLines[index];
       const cols = splitCsvLine(target.raw);
+      const nextWord = flattenText(
+        patch.word !== undefined ? patch.word : cols[0] || "",
+      );
+      const nextPhon = flattenText(
+        patch.phon !== undefined ? patch.phon : cols[1] || "",
+      );
+      const nextExp = flattenText(
+        patch.exp !== undefined ? patch.exp : cols[2] || "",
+      );
+      const nextSrc = flattenText(
+        patch.src !== undefined
+          ? patch.src
+          : cols[6] !== undefined
+            ? String(cols[6] || "").trim()
+            : "",
+      );
+      if (!nextWord) return false;
+      if (
+        dataLines.some((row, i) => {
+          if (i === index) return false;
+          const other = splitCsvLine(row.raw)[0] || "";
+          return other.trim().toLowerCase() === nextWord.toLowerCase();
+        })
+      ) {
+        return false;
+      }
+      const recovered = patch.exp !== undefined && !!nextExp.trim();
+      const nextStatus = recovered
+        ? ""
+        : cols[4] !== undefined
+          ? String(cols[4] || "").trim()
+          : "";
+      const currentTries =
+        Number.parseInt(String(cols[5] || "0"), 10) || 0;
+      const nextTries = recovered ? 0 : currentTries;
+      if (
+        nextWord === String(cols[0] || "") &&
+        nextPhon === String(cols[1] || "") &&
+        nextExp === String(cols[2] || "") &&
+        nextSrc === String(cols[6] || "").trim() &&
+        nextStatus === String(cols[4] || "").trim() &&
+        nextTries === currentTries
+      ) {
+        return true;
+      }
       const newCols = [
-        esc(flattenText(patch.word !== undefined ? patch.word : cols[0] || "")),
-        esc(flattenText(patch.phon !== undefined ? patch.phon : cols[1] || "")),
-        esc(flattenText(patch.exp !== undefined ? patch.exp : cols[2] || "")),
+        esc(nextWord),
+        esc(nextPhon),
+        esc(nextExp),
         cols[3] || "", // add_time 保持
-        cols[4] !== undefined ? (cols[4] || "").trim() : "", // status 保持
-        cols[5] !== undefined ? (cols[5] || "").trim() : "", // tries 保持
-        esc(
-          flattenText(
-            patch.src !== undefined
-              ? patch.src
-              : cols[6] !== undefined
-                ? (cols[6] || "").trim()
-                : "",
-          ),
-        ),
+        esc(nextStatus),
+        nextTries ? String(nextTries) : "",
+        esc(nextSrc),
       ];
       lines[target.idx] = newCols.join(",");
 
@@ -732,7 +800,8 @@ export async function retryFailedLocalWords(): Promise<number> {
     );
     localNotify(`正在重试 ${pending.length} 个待处理生词`);
 
-    let done = 0;
+    const patches = new Map<string, WordPatch>();
+    const successful = new Set<string>();
     const resultCache = new Map<
       string,
       { ok: boolean; result: string; phon: string }
@@ -754,24 +823,54 @@ export async function retryFailedLocalWords(): Promise<number> {
           dbg(`translate "${word}" → ok=${r.ok} resultLen=${r.result.length}`);
         }
         if (r.ok) {
-          const ok = await updateWord(word, {
+          patches.set(key, {
             phon: r.phon,
             exp: r.result,
             status: "",
             tries: 0,
           });
-          if (ok) {
-            done++;
-            dbg(`completed "${word}"`);
-          }
-        } else {
-          await updateWord(word, { tries: Number(entry.tries || 0) + 1 });
-          dbg(`word="${word}" FAILED tries→${Number(entry.tries || 0) + 1}`);
+          successful.add(key);
+        } else if (!successful.has(key)) {
+          const tries = Math.max(
+            patches.get(key)?.tries || 0,
+            Number(entry.tries || 0) + 1,
+          );
+          patches.set(key, { tries });
+          dbg(`word="${word}" FAILED tries→${tries}`);
         }
       } catch (e: any) {
         dbg(`word="${entry.word}" error: ${e?.message || e}`);
       }
     }
+    if (!patches.size) return 0;
+
+    // 网络翻译全部完成后再读取最新文件并合并：N 个词只写一次，且不会用
+    // 开始重试前的旧快照覆盖用户期间做出的编辑。
+    const done = await enqueueMutation(async () => {
+      try {
+        const file = getWordbookFile();
+        snapshotCache.delete(fileKey(file));
+        const content = await readContent(file);
+        if (!content) return 0;
+        const patched = applyWordPatches(content, patches);
+        if (patched.changed) {
+          await Zotero.File.putContentsAsync(
+            file,
+            "\uFEFF" + patched.content,
+            "UTF-8",
+          );
+        }
+        cacheSnapshot(
+          file,
+          patched.content,
+          wordsFromContent(patched.content),
+        );
+        return [...successful].filter((key) => patched.matched.has(key)).length;
+      } catch (e: any) {
+        dbg(`batch update error: ${e?.message || e}`);
+        return 0;
+      }
+    });
     dbg(`done, completed=${done}/${pending.length}`);
     return done;
   } catch (e: any) {

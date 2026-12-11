@@ -392,7 +392,11 @@ export function renderEntryHTML(w: {
   const exp = (w.exp || "").trim();
   const src = (w.src || "").trim();
   const status =
-    w.status === "completed" || w.status === "failed" ? w.status : "";
+    w.status === "completed" ||
+    w.status === "failed" ||
+    w.status === "pending"
+      ? w.status
+      : "";
   const tries = Number.isInteger(w.tries) ? String(w.tries) : "";
 
   const attrs = [
@@ -412,7 +416,13 @@ export function renderEntryHTML(w: {
 
   const lines: string[] = [];
   if (phon) lines.push(`音标：${escapeHtml(phon)}`);
-  if (exp) lines.push(`释义：${escapeHtml(exp)}`);
+  if (exp) {
+    // 每个释义换行都显式渲染为 <br>。裸换行会在下一次 parse 时被当成
+    // 无标签文本行，旧实现只保留“释义：”所在的第一行。
+    for (const [index, line] of exp.split(/\r\n?|\n/).entries()) {
+      lines.push(`${index === 0 ? "释义：" : ""}${escapeHtml(line)}`);
+    }
+  }
   const detail = lines.length ? `<br>${lines.join("<br>")}` : "";
 
   return `<li ${attrs}>${icon}<strong>${word}</strong>${link}${detail}</li>`;
@@ -548,18 +558,23 @@ export function parseNoteHTML(html: string): {
         10,
       ) || 0;
 
-    // Parse visible "音标：" / "释义：" lines (our format)
+    // Parse visible "音标：" / "释义：" lines (our format). Continuation
+    // lines after 释义 belong to the same multiline dictionary result.
+    let readingExp = false;
     for (const line of visibleLines(raw)) {
       const pm = line.match(/^音标[：:]\s*([\s\S]+)$/);
       if (pm) {
         phon = pm[1].trim();
+        readingExp = false;
         continue;
       }
       const em = line.match(/^释义[：:]\s*([\s\S]+)$/);
       if (em) {
         exp = em[1].trim();
+        readingExp = true;
         continue;
       }
+      if (readingExp) exp = `${exp}${exp ? "\n" : ""}${line.trim()}`;
     }
 
     const key = word.toLowerCase();
@@ -644,19 +659,32 @@ export async function addWordToNote(params: {
 
       const cleaned = (params.word || "").trim();
       if (!cleaned) return false;
-      if (entries.some((e) => e.word.toLowerCase() === cleaned.toLowerCase())) {
-        return true; // already present, not an error
+      const key = cleaned.toLowerCase();
+      const existing = entries.find((e) => e.word.toLowerCase() === key);
+      if (existing) {
+        const recoveredExp = String(params.exp || "").trim();
+        const needsRecovery =
+          existing.status === "failed" ||
+          existing.status === "pending" ||
+          !existing.exp.trim();
+        if (!needsRecovery || !recoveredExp) return true;
+        // 与本地 CSV 一致：联网后再次添加失败词，直接升级原条目。
+        existing.phon = params.phon || existing.phon;
+        existing.exp = recoveredExp;
+        existing.src = params.src || existing.src;
+        existing.status = params.status || "";
+        existing.tries = params.tries || 0;
+      } else {
+        // 新词插入到列表最前面（需求：新加入的生词放在前面，参考参考项目）
+        entries.unshift({
+          word: cleaned,
+          phon: params.phon || "",
+          exp: params.exp || "",
+          src: params.src || "",
+          status: params.status || "",
+          tries: params.tries || 0,
+        });
       }
-
-      // 新词插入到列表最前面（需求：新加入的生词放在前面，参考参考项目）
-      entries.unshift({
-        word: cleaned,
-        phon: params.phon || "",
-        exp: params.exp || "",
-        src: params.src || "",
-        status: params.status || "",
-        tries: params.tries || 0,
-      });
 
       // 标题固定用传入的 title（生词本名），即使笔记被手动改名也还原为生词本名
       note.setNote(renderNoteHTML(params.title || DEFAULT_TITLE, entries));
@@ -717,6 +745,43 @@ export async function deleteWordFromNote(
 }
 
 /**
+ * 批量删除词条：同一次写队列中重新读取并只保存一次，避免 N 个词触发 N 次整篇重写。
+ * 至少删除一个词条即返回 true；全部不存在时返回 false。
+ */
+export async function deleteWordsFromNote(
+  title: string,
+  words: string[],
+): Promise<boolean> {
+  const targets = new Set(
+    words.map((word) => String(word || "").trim().toLowerCase()).filter(Boolean),
+  );
+  if (!targets.size) return false;
+  return enqueueNoteMutation(async () => {
+    try {
+      const note = await ensureNoteByTitleUnlocked(title);
+      if (!note) return false;
+      await note.reload();
+      const entries = parseNoteHTML(note.getNote() || "");
+      const kept = entries.filter(
+        (entry) => !targets.has(entry.word.trim().toLowerCase()),
+      );
+      if (kept.length === entries.length) return false;
+      note.setNote(renderNoteHTML(title, kept));
+      await note.saveTx({ notifierData: {} });
+      Zotero.debug(
+        `[hover-translate-eudic/note] batch deleted ${entries.length - kept.length} words (total ${kept.length})`,
+      );
+      return true;
+    } catch (e: any) {
+      Zotero.debug(
+        `[hover-translate-eudic/note] deleteWordsFromNote error: ${e?.message || e}`,
+      );
+      return false;
+    }
+  });
+}
+
+/**
  * 按 word（大小写不敏感）更新笔记中的词条（生词本面板编辑用）。
  * patch 中未提供的字段保持原值；找不到返回 false。
  */
@@ -735,25 +800,53 @@ export async function updateWordInNote(
       const target = String(word || "")
         .trim()
         .toLowerCase();
-      let changed = false;
-      const updated = entries.map((e) => {
-        if (e.word.toLowerCase() !== target) return e;
-        changed = true;
-        return {
-          word: patch.word !== undefined ? patch.word : e.word,
-          phon: patch.phon !== undefined ? patch.phon : e.phon,
-          exp: patch.exp !== undefined ? patch.exp : e.exp,
-          src: patch.src !== undefined ? patch.src : e.src,
-          status: e.status,
-          tries: e.tries,
-        };
-      });
-      if (!changed) return false;
+      if (!target) return false;
+      const index = entries.findIndex((e) => e.word.toLowerCase() === target);
+      if (index < 0) return false;
+      const current = entries[index];
+      const nextWord = String(
+        patch.word !== undefined ? patch.word : current.word,
+      ).trim();
+      const nextPhon =
+        patch.phon !== undefined ? patch.phon : current.phon;
+      const nextExp = patch.exp !== undefined ? patch.exp : current.exp;
+      const nextSrc = patch.src !== undefined ? patch.src : current.src;
+      if (!nextWord) return false;
+      if (
+        entries.some(
+          (e, i) => i !== index && e.word.toLowerCase() === nextWord.toLowerCase(),
+        )
+      ) {
+        return false;
+      }
+      // 用户手动补齐释义后必须退出 failed/pending 队列，否则下次重启会
+      // 用自动翻译覆盖人工修改。
+      const recovered = patch.exp !== undefined && !!nextExp.trim();
+      const nextStatus = recovered ? "" : current.status;
+      const nextTries = recovered ? 0 : current.tries;
+      if (
+        nextWord === current.word &&
+        nextPhon === current.phon &&
+        nextExp === current.exp &&
+        nextSrc === current.src &&
+        nextStatus === current.status &&
+        nextTries === current.tries
+      ) {
+        return true;
+      }
+      entries[index] = {
+        word: nextWord,
+        phon: nextPhon,
+        exp: nextExp,
+        src: nextSrc,
+        status: nextStatus,
+        tries: nextTries,
+      };
 
-      note.setNote(renderNoteHTML(title, updated));
+      note.setNote(renderNoteHTML(title, entries));
       await note.saveTx({ notifierData: {} });
       Zotero.debug(
-        `[hover-translate-eudic/note] updated word: "${word}" (total ${updated.length})`,
+        `[hover-translate-eudic/note] updated word: "${word}" (total ${entries.length})`,
       );
       return true;
     } catch (e: any) {
@@ -1195,14 +1288,15 @@ function getReaderByItemID(itemID: number): any | null {
     } else {
       list = Object.values(readers);
     }
-    return (
-      list.find((entry) => {
-        const reader = entry?.tabID
-          ? Zotero.Reader.getByTabID(entry.tabID)
-          : entry;
-        return Number(reader?.itemID || reader?._item?.id || 0) === itemID;
-      }) || null
-    );
+    for (const entry of list) {
+      const reader = entry?.tabID
+        ? Zotero.Reader.getByTabID(entry.tabID)
+        : entry;
+      if (Number(reader?.itemID || reader?._item?.id || 0) === itemID) {
+        return reader || null;
+      }
+    }
+    return null;
   } catch {
     /* ignore */
   }
@@ -1915,15 +2009,18 @@ export async function retryOfflineAnnotations(): Promise<number> {
           );
           continue;
         }
-        const key = `${word.toLowerCase()}|${toLemma(word).toLowerCase()}`;
+        const lemma = toLemma(word).trim();
+        const key = (lemma || word).toLowerCase();
         let r = resultCache.get(key);
         if (!r) {
           const res = await translateWordStandalone(word);
-          // 原文词形翻译失败时回退词形还原形式
+          // 原文词形翻译失败时回退词形还原形式；lemma 未变化时不重复请求。
           const fallback =
             res.ok && res.result
               ? res
-              : await translateWordStandalone(toLemma(word));
+              : lemma && lemma.toLowerCase() !== word.toLowerCase()
+                ? await translateWordStandalone(lemma)
+                : res;
           r = {
             ok: !!fallback && fallback.ok && !!fallback.result,
             result: fallback && fallback.ok ? fallback.result || "" : "",
@@ -1961,8 +2058,7 @@ async function retryWordsInNote(note: any): Promise<number> {
   };
   try {
     await note.reload();
-    const html = note.getNote() || "";
-    const entries = parseNoteHTML(html);
+    const entries = parseNoteHTML(note.getNote() || "");
     dbg(`note id=${note.id}: parsed ${entries.length} entries`);
     const retriable = entries.filter(
       (e) => (e.status === "failed" || e.status === "pending") && e.tries < 3,
@@ -1972,43 +2068,81 @@ async function retryWordsInNote(note: any): Promise<number> {
     );
     if (retriable.length === 0) return 0;
 
-    let retried = 0;
+    // 网络阶段不持有笔记写锁，避免启动补译阻塞用户手动加词。
+    const results = new Map<
+      string,
+      {
+        ok: boolean;
+        result: string;
+        phon: string;
+        sourceWord: string;
+        nextTries: number;
+      }
+    >();
     for (const entry of retriable) {
       dbg(`retrying word="${entry.word}" (tries=${entry.tries})...`);
       const result = await translateWordStandalone(entry.word);
-      const live = entries.find(
-        (e) => e.word.toLowerCase() === entry.word.toLowerCase(),
-      );
-      if (!live) {
-        dbg(`  word="${entry.word}" no longer in entries, skip`);
-        continue;
-      }
-      if (result.ok && result.result) {
-        live.status = "completed";
-        live.exp = result.result;
-        if (result.phon) live.phon = result.phon;
-        live.tries = 0; // 成功后重置
-        dbg(`  word="${entry.word}" SUCCESS resultLen=${result.result.length}`);
-        // 同步补全注释：把「重启zotero后会自动翻译」提示替换为真实释义
-        await updateOfflineAnnotation(entry.word, result.result);
-      } else {
-        live.status = "failed";
-        live.tries = (live.tries || 0) + 1;
-        dbg(`  word="${entry.word}" FAILED tries→${live.tries}`);
-      }
-      retried++;
-      // 每处理一个词就落盘一次，避免中途崩溃丢失进度
-      try {
-        const title = noteTitle(note) || DEFAULT_TITLE;
-        note.setNote(renderNoteHTML(title, entries));
-        await note.saveTx({ notifierData: {} });
-        dbg(`  word="${entry.word}" saved to note (total ${entries.length})`);
-      } catch (e: any) {
-        dbg(`  word="${entry.word}" saveTx error: ${e?.message || e}`);
-      }
+      results.set(entry.word.toLowerCase(), {
+        ...result,
+        sourceWord: entry.word,
+        nextTries: (entry.tries || 0) + 1,
+      });
     }
-    dbg(`done, retried=${retried}`);
-    return retried;
+    if (!results.size) return 0;
+
+    // 只在最终合并阶段进入事务队列。重新 reload 后按 word 应用结果，保留
+    // 翻译期间新增/删除/编辑的内容，并且一轮最多 saveTx 一次。
+    const committed = await enqueueNoteMutation(async () => {
+      await note.reload();
+      const liveEntries = parseNoteHTML(note.getNote() || "");
+      const succeeded: { word: string; translation: string }[] = [];
+      let retried = 0;
+      let changed = false;
+      for (const live of liveEntries) {
+        const result = results.get(live.word.toLowerCase());
+        if (!result) continue;
+        if (
+          (live.status !== "failed" && live.status !== "pending") ||
+          live.tries >= 3
+        ) {
+          continue;
+        }
+        if (result.ok && result.result) {
+          live.status = "completed";
+          live.exp = result.result;
+          if (result.phon) live.phon = result.phon;
+          live.tries = 0;
+          succeeded.push({ word: result.sourceWord, translation: result.result });
+          dbg(
+            `  word="${live.word}" SUCCESS resultLen=${result.result.length}`,
+          );
+        } else {
+          live.status = "failed";
+          live.tries = Math.min(
+            3,
+            Math.max(result.nextTries, (live.tries || 0) + 1),
+          );
+          dbg(`  word="${live.word}" FAILED tries→${live.tries}`);
+        }
+        retried++;
+        changed = true;
+      }
+      if (changed) {
+        note.setNote(
+          renderNoteHTML(noteTitle(note) || DEFAULT_TITLE, liveEntries),
+        );
+        await note.saveTx({ notifierData: {} });
+        dbg(`batch saved ${retried} retried word(s)`);
+      }
+      return { retried, succeeded };
+    });
+
+    // 笔记保存成功后再更新注释，避免注释已补全而笔记仍显示失败状态。
+    for (const item of committed.succeeded) {
+      await updateOfflineAnnotation(item.word, item.translation);
+    }
+    dbg(`done, retried=${committed.retried}`);
+    return committed.retried;
   } catch (e: any) {
     Zotero.debug(
       `[hover-translate-eudic/note] retryWordsInNote error: ${e?.message || e}`,

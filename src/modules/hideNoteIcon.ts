@@ -239,6 +239,11 @@ function removeTrackedIDs(keys: string[]): void {
   const map = readTrackedMap();
   let changed = false;
   for (const aid of Object.keys(map)) {
+    if (!Array.isArray(map[aid])) {
+      delete map[aid];
+      changed = true;
+      continue;
+    }
     const before = map[aid].length;
     map[aid] = map[aid].filter((k) => !keySet.has(k));
     if (map[aid].length !== before) changed = true;
@@ -430,6 +435,21 @@ async function backfillAllTaggedFromDB(): Promise<boolean> {
     noteLog("backfillAllTaggedFromDB error: " + dumpErr(e));
     return false;
   }
+}
+
+let backfillStarted = false;
+function backfillTaggedOnce(): void {
+  if (backfillStarted) return;
+  backfillStarted = true;
+  void backfillAllTaggedFromDB().then((changed) => {
+    if (changed && getPref("hideNoteIcon")) {
+      try {
+        reapplyAll();
+      } catch (e) {
+        noteLog("backfill reapply error: " + dumpErr(e));
+      }
+    }
+  });
 }
 
 function getPatchParams(): PatchParams {
@@ -934,6 +954,7 @@ function reapplyAll(): number {
 
 /** 轮询扫描新打开的 reader（弹窗/标签页切换场景）。 */
 function scanAllReaders(): void {
+  if (!getPref("hideNoteIcon")) return;
   for (const reader of getAllReaders()) {
     if (attachedReaders.has(reader)) continue;
     if (attachToReader(reader)) {
@@ -950,6 +971,7 @@ function scanAllReaders(): void {
  */
 function scanSdtViews(): void {
   const enabled = !!getPref("hideNoteIcon");
+  if (!enabled) return;
   for (const reader of getAllReaders()) {
     const win = getReaderInnerWindow(reader);
     if (!win) continue;
@@ -991,8 +1013,13 @@ let lastParamsKey = "";
  * 轮询也能在 3 秒内发现 pref 变化并重新应用。
  * getPatchParams() 按最新 pref 计算，重复应用幂等。
  */
+function paramsPollKey(): string {
+  // 关闭时无需解析 annotationTrackedIDs，也不因后台加词而重放 patch。
+  return getPref("hideNoteIcon") ? JSON.stringify(getPatchParams()) : "off";
+}
+
 function pollPrefParams(): void {
-  const key = JSON.stringify(getPatchParams());
+  const key = paramsPollKey();
   if (key !== lastParamsKey) {
     lastParamsKey = key;
     noteLog("pref params changed via poll: " + key);
@@ -1018,7 +1045,7 @@ export function initHideNoteIcon(): void {
   } catch (e) {
     noteLog("normalize error: " + dumpErr(e));
   }
-  lastParamsKey = JSON.stringify(getPatchParams());
+  lastParamsKey = paramsPollKey();
   pollTimer = setInterval(() => {
     try {
       scanAllReaders();
@@ -1031,8 +1058,11 @@ export function initHideNoteIcon(): void {
 
   for (const key of PREF_KEYS) {
     const sym = registerPrefObserver(key, () => {
-      lastParamsKey = JSON.stringify(getPatchParams());
+      lastParamsKey = paramsPollKey();
       noteLog("pref changed: " + key + " -> " + lastParamsKey);
+      const enabled = !!getPref("hideNoteIcon");
+      if (key === "hideNoteIcon" && enabled) backfillTaggedOnce();
+      if (!enabled && key !== "hideNoteIcon") return;
       try {
         reapplyAll();
       } catch (e) {
@@ -1045,20 +1075,11 @@ export function initHideNoteIcon(): void {
   // 监听注释删除/回收站事件，即时清理跟踪列表
   registerItemNotifier();
 
-  // 存量恢复：启动时全库扫描，把带本插件标签（生词/术语）的注释 key
-  // 一次性补录进跟踪列表 —— 旧版本被误删/漏录的单词、术语注释无需逐个
-  // 重新打开 PDF，重启插件后即恢复隐藏。
-  void backfillAllTaggedFromDB().then((changed) => {
-    if (changed) {
-      try {
-        reapplyAll();
-      } catch (e) {
-        noteLog("backfill reapply error: " + dumpErr(e));
-      }
-    }
-  });
-
-  reapplyAll();
+  // 存量全库补录仅在功能开启时执行；关闭状态不扫描数据库、不注入 Reader。
+  if (getPref("hideNoteIcon")) {
+    backfillTaggedOnce();
+    reapplyAll();
+  }
   noteLog("init done");
 }
 

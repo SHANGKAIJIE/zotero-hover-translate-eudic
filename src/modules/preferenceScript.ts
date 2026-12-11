@@ -13,8 +13,8 @@ import { config } from "../../package.json";
 import { getPref, setPref } from "../utils/prefs";
 import { getString } from "../utils/locale";
 import { EudicClient } from "./eudic";
-import { MaimemoClient, createMaimemoClientFromPrefs } from "./maimemo";
-import { ShanbayClient, createShanbayClientFromPrefs } from "./shanbay";
+import { MaimemoClient } from "./maimemo";
+import { ShanbayClient } from "./shanbay";
 import { exportWordbook, exportWordEntries } from "./eudicExport";
 import { getWords as getLocalWords } from "./localWordbook";
 import {
@@ -31,88 +31,6 @@ import { FilePickerHelper } from "zotero-plugin-toolkit";
 
 const ref = config.addonRef;
 const $ = (id: string, win: Window) => win.document.getElementById(id) as any;
-
-const DEFAULTS: Record<string, any> = {
-  enableHoverTranslate: true,
-  triggerMode: "hover",
-  modifierCtrl: false,
-  modifierAlt: false,
-  modifierShift: false,
-  enableHighlight: false,
-  highlightColor: "rgba(255,233,79,1.0)",
-  hoverDelay: 900,
-  disableOnSelection: true,
-  enablePronunciationButton: false,
-  enableAutoPronunciation: false,
-  pronunciationShortcut: "",
-  popupAutoCloseDelay: 30,
-  popupPosition: "top",
-  translateDisplayMode: "simple",
-  translateEngine: "dict" as string,
-  enableEudicSync: false,
-  wordbookPlatform: "eudic",
-  eudicToken: "",
-  eudicCategoryId: "0",
-  eudicCategoryName: "默认生词本",
-  maimemoToken: "",
-  maimemoCategoryId: "",
-  maimemoCategoryName: "",
-  shanbayToken: "",
-  shanbayCategoryId: "default",
-  shanbayCategoryName: "默认生词本",
-  eudicLanguage: "en",
-  buttonShowScene: "both",
-  addWordMode: "manual",
-  addWordShortcut: "",
-  lemmaMode: "lemma",
-  localSavePath: "",
-  zoteroNoteTitle: "生词本",
-  // 同步至本地（平台为欧路/扇贝/墨墨时显示）
-  syncToLocal: "none",
-  // 术语库设置
-  enableTerminology: false,
-  terminologyPlatform: "local",
-  terminologyLocalSavePath: "",
-  terminologyNoteTitle: "术语库",
-  // 生词本面板设置
-  enableWordbookPanel: false,
-  panelFontSize: 15,
-  panelHidePhon: false,
-  panelHideExp: false,
-  panelHidePlay: false,
-  panelHideAbbr: false,
-  panelWordScope: "current",
-  panelSortMode: "reverse",
-  panelContentMode: "wordbook",
-  // 注释设置
-  enableAnnotationSync: false,
-  enableAnnotationTranslate: false,
-  annotationTranslatePosition: "comment",
-  annotationTranslatePositionInBody: "before",
-  annotationSeparator: "\n\n",
-  annotationMarkType: "highlight",
-  annotationColor: "#ffd400",
-  enableAnnotationAutoTag: false,
-  annotationTagName: "单词",
-  // 术语注释
-  enableTerminologyAnnotationSync: false,
-  terminologyMarkType: "highlight",
-  terminologyColor: "#ffd400",
-  terminologyTagName: "术语",
-  terminologyAnnotationTranslate: false,
-  terminologyTranslatePosition: "comment",
-  terminologyTranslatePositionInBody: "before",
-  terminologySeparatorMode: "newline",
-  terminologySeparator: "\n\n",
-  terminologyWordPosition: "none",
-  terminologyAnnotationAutoTag: false,
-  hideNoteIcon: false,
-  hideNoteIconMode: "word",
-  hideNoteIconNotes: false,
-  exportContent: "wordbook",
-  exportAutoReveal: true,
-  exportSavePath: "",
-};
 
 /**
  * 设置面板横向标题切换（基础/生词本/术语库/侧边栏/注释/导出/其他）。
@@ -1816,9 +1734,15 @@ async function refreshCategories(win: Window, silent: boolean) {
   pdbg("refreshCategories start");
 
   const platform = getPref("wordbookPlatform") as string;
-  const isCurrent = () =>
-    generation === refreshGeneration &&
-    getPref("wordbookPlatform") === platform;
+  const isCurrent = () => {
+    try {
+      return generation === refreshGeneration &&
+        getPref("wordbookPlatform") === platform &&
+        !!win.document?.documentElement;
+    } catch {
+      return false;
+    }
+  };
 
   // Zotero 笔记平台：笔记名称固定为「生词本」，下拉禁用，无需远程列表
   if (platform === "zotero") {
@@ -1891,8 +1815,6 @@ async function refreshCategories(win: Window, silent: boolean) {
     return;
   }
 
-  while (popup.firstChild) popup.removeChild(popup.firstChild);
-
   let categories: { id: string; name: string; language: string }[] = [];
   try {
     if (platform === "shanbay") {
@@ -1909,18 +1831,7 @@ async function refreshCategories(win: Window, silent: boolean) {
   } catch (e: any) {
     if (!isCurrent()) return;
     pdbg(`getCategories failed: status=${e?.status} msg=${e?.message}`);
-    const def = (win.document as any).createXULElement("menuitem") as any;
-    def.setAttribute("value", "0");
-    def.setAttribute("label", "默认生词本");
-    popup.appendChild(def);
-    try {
-      menulist.selectedIndex = 0;
-      menulist.value = "0";
-    } catch {
-      /* ignore */
-    }
-    setPref("eudicCategoryId", "0");
-    setPref("eudicCategoryName", "默认生词本");
+    // 保留请求前的列表和平台选择；失败不能改写另一平台的默认词本。
     if (!silent) {
       const status = e?.status;
       const msg =
@@ -1935,6 +1846,7 @@ async function refreshCategories(win: Window, silent: boolean) {
   }
 
   if (!isCurrent()) return;
+  while (popup.firstChild) popup.removeChild(popup.firstChild);
   const items: any[] = [];
   if (categories.length === 0) {
     const def = (win.document as any).createXULElement("menuitem") as any;

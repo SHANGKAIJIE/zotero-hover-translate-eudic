@@ -20,6 +20,11 @@ const RESULT_PROP = "__htePageDataResult";
 const READY_PROP = "__htePageDataReady";
 let pageRequestCounter = 0;
 
+// 同一个 reader 窗口的 PDF.js 原生窗口在页面生命周期内保持稳定。
+// 仅缓存成功解析的 Window；每次命中仍校验窗口和 PDFViewerApplication，
+// reader 重载或窗口销毁后立即重新遍历，不缓存 null / 失效引用。
+const nativeViewerWindows = new WeakMap<Window, Window>();
+
 export interface RawPageData {
   chars: RawChar[];
   viewBox: number[] | null;
@@ -41,60 +46,31 @@ export interface RawChar {
   ignorable: boolean;
 }
 
-/** 取 pdf.js 全局应用对象（递归 iframe）。 */
+/** 取 pdf.js 全局应用对象；与数据桥接共用同一条原生窗口解析路径。 */
 export function getPdfViewerApp(innerWin: Window): any | null {
   try {
-    return searchIframesForApp(innerWin);
+    return (getNativeViewerWindow(innerWin) as any)?.PDFViewerApplication ?? null;
   } catch {
     return null;
   }
 }
 
-function hasPdfViewerApp(win: Window): boolean {
+function isUsableNativeViewerWindow(
+  win: Window | null | undefined,
+): win is Window {
+  if (!win) return false;
   try {
-    return !!(
-      (win as any).wrappedJSObject?.PDFViewerApplication ||
-      (win as any).PDFViewerApplication
-    );
+    return !!(!(win as any).closed && (win as any).PDFViewerApplication);
   } catch {
     return false;
   }
-}
-
-function searchIframesForApp(rootWin: Window, depth = 0): any | null {
-  try {
-    if (hasPdfViewerApp(rootWin)) {
-      return (
-        (rootWin as any).wrappedJSObject?.PDFViewerApplication ??
-        (rootWin as any).PDFViewerApplication ??
-        null
-      );
-    }
-    if (depth > 5) return null;
-    const iframes = rootWin?.document?.querySelectorAll("iframe");
-    if (!iframes) return null;
-    for (const iframe of Array.from(iframes)) {
-      try {
-        const cw = (iframe as HTMLIFrameElement).contentWindow;
-        if (cw) {
-          const found = searchIframesForApp(cw, depth + 1);
-          if (found) return found;
-        }
-      } catch {
-        /* cross-origin */
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
 }
 
 /** 当前页索引（0-based）；取不到返回 -1。 */
 export function currentPageIndexOf(innerWin: Window): number {
   try {
     const n = getPdfViewerApp(innerWin)?.pdfViewer?.currentPageNumber;
-    return typeof n === "number" ? n - 1 : -1;
+    return Number.isInteger(n) && n >= 1 ? n - 1 : -1;
   } catch {
     return -1;
   }
@@ -103,11 +79,15 @@ export function currentPageIndexOf(innerWin: Window): number {
 /** 获取持有 PDFViewerApplication 的 iframe 原生 window（未 XPC 包装）。 */
 function getNativeViewerWindow(innerWin: Window): Window | null {
   try {
+    const cached = nativeViewerWindows.get(innerWin);
+    if (isUsableNativeViewerWindow(cached)) return cached;
+    if (cached) nativeViewerWindows.delete(innerWin);
+
     const walk = (win: Window, depth: number): Window | null => {
       if (depth > 5) return null;
       try {
-        const native = (win as any).wrappedJSObject ?? win;
-        if (native?.PDFViewerApplication) return native;
+        const native = ((win as any).wrappedJSObject ?? win) as Window;
+        if (isUsableNativeViewerWindow(native)) return native;
       } catch {
         /* ignore */
       }
@@ -131,7 +111,9 @@ function getNativeViewerWindow(innerWin: Window): Window | null {
       }
       return null;
     };
-    return walk(innerWin, 0);
+    const found = walk(innerWin, 0);
+    if (found) nativeViewerWindows.set(innerWin, found);
+    return found;
   } catch {
     return null;
   }
@@ -147,7 +129,7 @@ function getNativeViewerWindow(innerWin: Window): Window | null {
 function ensureInjected(nativeWin: Window): boolean {
   try {
     if (
-      (nativeWin as any)[INJECTED_FN] &&
+      typeof (nativeWin as any)[INJECTED_FN] === "function" &&
       (nativeWin as any).__htePdfBridgeVersion === 2
     ) {
       return true;
@@ -255,9 +237,11 @@ function ensureInjected(nativeWin: Window): boolean {
                 try {
                   const src = Array.isArray(data?.chars) ? data.chars : [];
                   const chars = src
-                    .map((ch: any) => {
+                    .map((ch: any, i: number) => {
                       if (
                         typeof ch?.c !== "string" ||
+                        ch.c === "undefined" ||
+                        ch.c === "null" ||
                         !Array.isArray(ch?.rect) ||
                         ch.rect.length < 4
                       )
@@ -265,7 +249,10 @@ function ensureInjected(nativeWin: Window): boolean {
                       return {
                         c: ch.c,
                         u: typeof ch.u === "string" ? ch.u : ch.c,
-                        offset: typeof ch.offset === "number" ? ch.offset : -1,
+                        offset:
+                          typeof ch.offset === "number" && ch.offset >= 0
+                            ? ch.offset
+                            : i,
                         rect: [
                           Number(ch.rect[0]),
                           Number(ch.rect[1]),

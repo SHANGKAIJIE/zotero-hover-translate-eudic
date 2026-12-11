@@ -32,7 +32,9 @@ import { cancelPopupAutoClose, resumePopupAutoClose } from "./hoverTranslate";
  * Google TTS 最终兜底（按 lang 合成，支持多语言）。语言取 eudicLanguage。
  */
 export function buildTtsFallbackUrls(word: string, lang?: string): string[] {
-  const w = encodeURIComponent(word || "");
+  const raw = String(word || "").trim();
+  if (!raw) return [];
+  const w = encodeURIComponent(raw);
   const l = encodeURIComponent(lang || (getPref("eudicLanguage") as string) || "en");
   return [
     `https://dict.youdao.com/dictvoice?audio=${w}&type=1`,
@@ -53,11 +55,8 @@ export function buildTtsFallbackUrls(word: string, lang?: string): string[] {
  * 同一元素串行换 src 重试，避免并发。
  */
 /**
- * 模块级单例 <audio> 元素（主窗口 document 创建，chrome 无 CSP/autoplay
- * 限制）。v0.4.x P4 修复：playAudio 每次新建独立 <audio> 会导致同一 keydown
- * 事件触发 2 次 handler 时物理上并发双声（attachToReader 竞态装 2 份监听）。
- * 单例化后，新调用先 pause() 旧播放再换 src——无论上游触发几次，同一时刻
- * 只有一个 <audio> 在播。
+ * 模块级唯一活动 <audio> 引用。新播放会先暂停并移除旧元素，再创建新元素，
+ * 避免复用 src 时旧加载的 abort 被误判为当前来源失败；任何时刻只有一条播放链。
  */
 let sharedAudio: any = null;
 /** 播放代次：被替换/停止后，旧 play() Promise 不得再启动状态回调。 */
@@ -129,6 +128,9 @@ let playingStateCb: ((playing: boolean) => void) | null = null;
 /** 停止当前 HTML Audio，并让所有尚未完成的播放回调失效。 */
 export function stopAudio(): void {
   playGeneration += 1;
+  // 显式停止代表新的用户意图，不应被停止前的 200ms 去抖阻止重播。
+  lastPlayAt = 0;
+  lastPlayKey = "";
   const audio = sharedAudio;
   const cb = playingStateCb;
   playingStateCb = null;
@@ -237,8 +239,11 @@ export function playAudio(
       audio.src = url;
       // 不显式 load()：src 赋值已触发资源加载；再 load() 会 abort 首次加载并
       // fire abort 事件，被 onFail 误判为当前 URL 失败而连锁切换来源。
-      if (rate != null && rate > 0) {
-        try { audio.playbackRate = rate; } catch { /* ignore */ }
+      if (rate != null) {
+        const safeRate = Number.isFinite(rate) && rate > 0
+          ? Math.min(2, Math.max(0.5, rate))
+          : 1;
+        try { audio.playbackRate = safeRate; } catch { /* ignore */ }
       }
       const p: any = audio.play();
       if (p && typeof p.catch === "function") {
@@ -285,14 +290,19 @@ export function playAudio(
  * 当前播放的是哪个词的发音）。样式与 applyBtnFeedback 的按下状态一致：
  * 即时变暗 + 微缩（无过渡），保持 ~130ms 后平滑恢复。
  */
+const flashTimers = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
+
 export function flashPronButton(btn: HTMLButtonElement | null | undefined): void {
   try {
     if (!btn || !btn.isConnected) return;
+    const previous = flashTimers.get(btn);
+    if (previous !== undefined) clearTimeout(previous);
     btn.style.transition = "color 0.2s, border-color 0.2s, box-shadow 0.2s";
     btn.style.filter = "brightness(0.75)";
     btn.style.transform = "scale(0.92)";
     btn.style.boxShadow = "0 0 8px rgba(128,128,128,0.4)";
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      flashTimers.delete(btn);
       try {
         if (!btn.isConnected) return;
         btn.style.transition =
@@ -302,6 +312,7 @@ export function flashPronButton(btn: HTMLButtonElement | null | undefined): void
         btn.style.boxShadow = "none";
       } catch { /* ignore */ }
     }, 130);
+    flashTimers.set(btn, timer);
   } catch {
     /* ignore */
   }

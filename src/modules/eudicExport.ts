@@ -11,7 +11,7 @@
  *   - json: full structured data
  */
 
-import { EudicClient, EudicWordEntry } from "./eudic";
+import type { EudicClient, EudicWordEntry } from "./eudic";
 
 const EXPORT_FILENAME = "eudic-wordbook";
 
@@ -293,7 +293,7 @@ function toCsvSimple(rows: { word: string }[]): string {
 }
 
 function toTsvSimple(rows: { word: string }[]): string {
-  return `word\n${rows.map((r) => r.word || "").join("\n")}`;
+  return `word\n${rows.map((r) => esc(r.word || "", "\t")).join("\n")}`;
 }
 
 function toJsonSimple(rows: { word: string }[], note?: string): string {

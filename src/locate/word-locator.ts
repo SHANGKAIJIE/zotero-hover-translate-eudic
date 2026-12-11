@@ -87,6 +87,36 @@ interface DomContext {
   next2: string;
 }
 
+/** PageBundle 构建后不可变；词文本索引与其共用 WeakMap 生命周期。 */
+interface WordMatchIndex {
+  metadata: Map<WordSpan, { normalized: string; segments: string[] }>;
+  byText: Map<string, WordSpan[]>;
+}
+const wordMatchIndexes = new WeakMap<PageBundle, WordMatchIndex>();
+
+function wordMatchIndexOf(bundle: PageBundle): WordMatchIndex {
+  let index = wordMatchIndexes.get(bundle);
+  if (index) return index;
+  index = { metadata: new Map(), byText: new Map() };
+  const add = (key: string, word: WordSpan) => {
+    if (!key) return;
+    const list = index!.byText.get(key);
+    if (list) list.push(word);
+    else index!.byText.set(key, [word]);
+  };
+  for (const word of bundle.words) {
+    const normalized = normalizeWord(word.text);
+    const segments = wordSegments(word.text);
+    index.metadata.set(word, { normalized, segments });
+    add(normalized, word);
+    for (const segment of segments) {
+      if (segment !== normalized) add(segment, word);
+    }
+  }
+  wordMatchIndexes.set(bundle, index);
+  return index;
+}
+
 /**
  * 单词定位主入口。返回：
  *  - LocatedWord：命中；
@@ -192,6 +222,9 @@ export function locateWordOnPage(
   // （range.getClientRects），行归属判定优先用它而非换算后的 py，
   // 根治坐标换算（viewBox/convertToPdfPoint）误差对选行的影响。
   const aRow = aRowAnchor(aRects, mouseY);
+  const rowViewportCache = new Map<WordSpan, ReturnType<typeof candidateViewportRect>>();
+  const checkRow = (word: WordSpan): boolean =>
+    rowCheckPass(innerWin, bundle, word, aRow, py, rowViewportCache);
 
   // 候选空间：句内 words（坐标可用时）；坐标不可用退化为全页。
   let sentence = null as { words: WordSpan[] } | null;
@@ -247,17 +280,31 @@ export function locateWordOnPage(
   // wordBreakAfter 把连字符词切为整词（"prior-based"）。因此候选匹配
   // 支持「hitWord 是候选词的连字符段之一」。
   const hitSegments = wordSegments(hitWord);
-  const matchCandidates = (pool: WordSpan[]): WordSpan[] =>
-    pool.filter((w) => {
-      if (normalizeWord(w.text) === normHit) return true;
-      return wordSegments(w.text).some((seg) => hitSegments.includes(seg));
+  const hitSegmentSet = new Set(hitSegments);
+  const matchIndex = wordMatchIndexOf(bundle);
+  const matchCandidates = (pool: WordSpan[]): WordSpan[] => {
+    if (pool === bundle.words) {
+      // 全页兜底是旧实现的最高频热点：索引命中代替全页重复 normalize/split。
+      const found = new Set<WordSpan>();
+      for (const word of matchIndex.byText.get(normHit) || []) found.add(word);
+      for (const segment of hitSegments) {
+        for (const word of matchIndex.byText.get(segment) || []) found.add(word);
+      }
+      return Array.from(found).sort((a, b) => a.wordIndex - b.wordIndex);
+    }
+    return pool.filter((word) => {
+      const meta = matchIndex.metadata.get(word);
+      if (!meta) return false;
+      if (meta.normalized === normHit) return true;
+      return meta.segments.some((segment) => hitSegmentSet.has(segment));
     });
+  };
   let candidates = matchCandidates(space);
 
   if (candidates.length === 1) {
     // ① 单候选行归属校验（v0.3.6 修复）
     if (px !== undefined || aRow) {
-      if (!rowCheckPass(innerWin, bundle, candidates[0], aRow, py)) {
+      if (!checkRow(candidates[0])) {
         return null;
       }
     }
@@ -279,7 +326,7 @@ export function locateWordOnPage(
       if (matched.length === 1) {
         // ② 唯一命中同样做行归属校验
         if (px !== undefined || aRow) {
-          if (!rowCheckPass(innerWin, bundle, matched[0], aRow, py)) {
+          if (!checkRow(matched[0])) {
             return null;
           }
         }
@@ -320,7 +367,7 @@ export function locateWordOnPage(
             bestScore > runnerUp
           ) {
             if (px !== undefined || aRow) {
-              if (!rowCheckPass(innerWin, bundle, best, aRow, py)) {
+              if (!checkRow(best)) {
                 return null;
               }
             }
@@ -348,7 +395,7 @@ export function locateWordOnPage(
       });
       if (inRow.length === 1) {
         // P2-F v0.4.x：行锁定后行内唯一 → 直接采用（过行校验）
-        if (rowCheckPass(innerWin, bundle, inRow[0], aRow, py)) {
+        if (checkRow(inRow[0])) {
           return toLocated(bundle, inRow[0], px);
         }
         return null;
@@ -397,7 +444,7 @@ export function locateWordOnPage(
           // 是跨行粘附的直接推手），改为固定小容差 max(4, 行高×0.25)。
           const tol = Math.max(4, (sameBest.rect[3] - sameBest.rect[1]) * 0.25);
           if (mouseD <= minOther + tol) {
-            if (rowCheckPass(innerWin, bundle, sameBest, aRow, py)) {
+            if (checkRow(sameBest)) {
               return toLocated(bundle, sameBest, px);
             }
           }
@@ -417,7 +464,7 @@ export function locateWordOnPage(
     }
     if (best) {
       // 行归属校验兜底：候选与鼠标行严重不符（不同行）→ 拒绝
-      if (!rowCheckPass(innerWin, bundle, best, aRow, py)) {
+      if (!checkRow(best)) {
         return null;
       }
       return toLocated(bundle, best, px);
@@ -442,7 +489,7 @@ export function locateWordOnPage(
       )
     ) {
       if (px !== undefined || aRow) {
-        if (!rowCheckPass(innerWin, bundle, closest, aRow, py)) {
+        if (!checkRow(closest)) {
           return null;
         }
       }
@@ -1099,9 +1146,14 @@ function rowCheckPass(
   w: WordSpan,
   aRow: { top: number; left: number; width: number; height: number } | null,
   py: number | undefined,
+  viewportCache?: Map<WordSpan, ReturnType<typeof candidateViewportRect>>,
 ): boolean {
   if (aRow) {
-    const cv = candidateViewportRect(innerWin, bundle, w);
+    let cv = viewportCache?.get(w);
+    if (!viewportCache?.has(w)) {
+      cv = candidateViewportRect(innerWin, bundle, w);
+      viewportCache?.set(w, cv);
+    }
     if (cv) {
       const ax = aRow.left + aRow.width / 2;
       const cx = cv.left + cv.width / 2;

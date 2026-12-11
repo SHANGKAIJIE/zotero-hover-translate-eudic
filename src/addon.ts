@@ -1,7 +1,7 @@
 import { config } from "../package.json";
 import hooks from "./hooks";
 import { createZToolkit } from "./utils/ztoolkit";
-import { EudicClient, EudicCategory } from "./modules/eudic";
+import type { EudicClient, EudicCategory } from "./modules/eudic";
 
 class Addon {
   public data: {
