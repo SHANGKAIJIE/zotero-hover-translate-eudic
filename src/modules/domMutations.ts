@@ -6,9 +6,11 @@ function isElement(node: Node | null): node is Element {
 
 function containsIframe(node: Node | null): boolean {
   if (!isElement(node)) return false;
-  return (
-    node.tagName.toLowerCase() === "iframe" || !!node.querySelector?.("iframe")
-  );
+  if (node.tagName.toLowerCase() === "iframe") return true;
+  // 叶子元素不可能包含 iframe。React 提交会产生大量小节点（span/div 叶子），
+  // 对每个节点做 querySelector("iframe") 全子树搜索会在阅读器挂载时阻塞主线程。
+  if (node.childElementCount === 0) return false;
+  return !!node.querySelector?.("iframe");
 }
 
 /** Reader window collection only changes when an iframe enters/leaves the tree. */

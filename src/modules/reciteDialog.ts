@@ -22,7 +22,6 @@ import { buildQueue, grade, readRecitePrefs, splitSyllables } from "./recite";
 import {
   loadMemory,
   mutateMemory,
-  todayDueCount,
   localDate,
   type ReciteMemory,
   type ReciteRating,
@@ -692,10 +691,23 @@ function buildOverlay(
 
   const mask = el(doc, "div", { class: "hte-recite-mask", tabindex: "-1" });
 
-  /* ---- 标题栏：待复习 N · 新词 M（居中） | ✕（右） ---- */
-  const titleMid = el(doc, "span", { class: "hte-recite-title-mid" }, [
-    `待复习 ${todayDueCount(memory)} · 新词 ${newCount(queue)}`,
-  ]);
+  /* ---- 标题栏：待复习 N · 新词 M（居中，实时剩余量） | ✕（右） ---- */
+  // Anki 式剩余计数：统计当前队列（含当前词与插回的重现卡）中未完成的
+  // 复习/新词数，每最终完成一词递减；finish 后归零。
+  const titleMid = el(doc, "span", { class: "hte-recite-title-mid" });
+  function updateTitleRemaining(): void {
+    if (finished) {
+      titleMid.textContent = "待复习 0 · 新词 0";
+      return;
+    }
+    let reviews = 0;
+    let news = 0;
+    for (let i = idx; i < queue.length; i++) {
+      if (queue[i]?.isNew) news++;
+      else reviews++;
+    }
+    titleMid.textContent = `待复习 ${reviews} · 新词 ${news}`;
+  }
   const closeBtn = el(
     doc,
     "span",
@@ -902,6 +914,7 @@ function buildOverlay(
     const total = initialTodayCount + initialTotal;
     progressTxt.textContent = `已背 ${done} / ${total}`;
     barIn.style.width = `${total > 0 ? (done / total) * 100 : 0}%`;
+    updateTitleRemaining();
     updateFooter();
   }
 
@@ -1552,10 +1565,9 @@ function buildOverlay(
     const next = idx + delta;
     if (next < 0 || next >= queue.length) return;
     // 当前词若有未确认评分，先落盘（视为确认），避免切换时丢失；
-    // 导航离开视为「背完」，一并计入已背/进度（不重现）
+    // 导航离开不计入「已背/进度」（Anki 式：跳过≠完成），该词本次也不会重现
     if (pendingRating) {
       commitRating(pendingRating);
-      completed.add(queue[idx].word.trim().toLowerCase());
     }
     idx = next;
     pendingRating = null;
@@ -1712,10 +1724,6 @@ function buildOverlay(
 }
 
 /* ---------------- 统计辅助 ---------------- */
-
-function newCount(queue: ReturnType<typeof buildQueue>): number {
-  return queue.filter((q) => q.isNew).length;
-}
 
 /** 归一化音标：phon 存储时已带斜杠（如 /'prematfe(r)/），避免重复包裹成 //...//。 */
 function formatPhon(phon: string): string {

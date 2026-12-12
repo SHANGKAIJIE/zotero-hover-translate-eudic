@@ -39,6 +39,32 @@ function isKnown(word: string): boolean {
   return knownSet.has(word);
 }
 
+// 空闲分片预热 knownSet：2.2MB 词表约 28 万词条，一次性 split + Set 构建
+// 在首次取词时会造成数百毫秒的主线程冻结。启动后延迟 3s 在后台分片构建
+// （每片 2 万词，片间让出事件循环）；构建完成前 isKnown 仍走上面的同步
+// 兜底，词形还原行为与旧版完全一致。
+function prewarmKnownSet(): void {
+  if (knownSet) return;
+  const tokens = (KNOWN_RAW as string).split(" ");
+  const set = new Set<string>();
+  let i = 0;
+  const CHUNK = 20000;
+  const step = () => {
+    if (knownSet) return; // 同步兜底已构建，放弃预热
+    const end = Math.min(i + CHUNK, tokens.length);
+    for (; i < end; i++) set.add(tokens[i]);
+    if (i < tokens.length) {
+      setTimeout(step, 0);
+    } else {
+      knownSet = set;
+    }
+  };
+  setTimeout(step, 0);
+}
+const prewarmTimer = setTimeout(prewarmKnownSet, 3000);
+// Node 测试环境（lemma_probe 等脚本）中不让该定时器阻止进程退出。
+(prewarmTimer as unknown as { unref?: () => void })?.unref?.();
+
 // ── Validated suffix rules (OOV only) ───────────────────────────────────
 // Every rule returns a candidate *only* if that candidate is a known headword.
 // Rules are tried in order; the first hit wins.

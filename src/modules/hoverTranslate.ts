@@ -2125,30 +2125,24 @@ function getWordAtPoint(
 
   if (!directText) {
     // ".annotationLayer" 是 pdf.js 原生注解层；"#annotation-overlay" 是
-    // Zotero 10 DOMView/SDT 的 shadow-root 宿主。宿主及其 open shadow root
-    // 后代都要禁用，因为后代可能显式设置 pointer-events:auto。
+    // Zotero 10 DOMView/SDT 的 shadow-root 宿主。这些覆盖层都是绝对定位的
+    // 浮层，整体 display:none 即可移除命中目标，且不影响正文排版——
+    // 不必逐后代写 pointer-events（shadow root 有上万节点，逐帧两次全量
+    // 样式写入 + 强制布局会阻塞主线程）。同一同步块内恢复，无可见闪烁。
     const layers = doc.querySelectorAll(
       ".annotationLayer, #annotation-overlay",
     ) as NodeListOf<HTMLElement>;
-    const disabled: HTMLElement[] = [];
-    const prevPE: string[] = [];
-    const suppress = (el: HTMLElement) => {
-      disabled.push(el);
-      prevPE.push(el.style.pointerEvents);
-      el.style.pointerEvents = "none";
-      try {
-        el.shadowRoot?.querySelectorAll<HTMLElement>("*").forEach(suppress);
-      } catch {
-        /* ignore */
-      }
-    };
-    layers.forEach(suppress);
+    const prevDisplay: string[] = [];
+    layers.forEach((el: HTMLElement) => {
+      prevDisplay.push(el.style.display);
+      el.style.display = "none";
+    });
     try {
       cp = readCaretPosition();
     } finally {
-      for (let i = disabled.length - 1; i >= 0; i--) {
+      for (let i = layers.length - 1; i >= 0; i--) {
         try {
-          disabled[i].style.pointerEvents = prevPE[i];
+          layers[i].style.display = prevDisplay[i];
         } catch {
           /* ignore */
         }
@@ -3104,6 +3098,10 @@ function observeHighlightPage(innerWin: Window, pageEl: HTMLElement | null) {
     };
     state.observer = new MutationObserver((mutations) => {
       try {
+        // 快速短路：用户不在词上（lastRange 已清）→ 无需自愈。
+        // 必须先于 hasExternalHighlightMutation 判断：textLayer 重建会产生
+        // 数千条 mutation 记录，无高亮活跃时逐条 closest() 扫描纯属浪费。
+        if (!(innerWin as any).__hteLastRange) return;
         if (
           !hasExternalHighlightMutation(
             mutations,
@@ -3113,8 +3111,6 @@ function observeHighlightPage(innerWin: Window, pageEl: HTMLElement | null) {
         ) {
           return;
         }
-        // 快速短路：用户不在词上（lastRange 已清）→ 无需自愈
-        if (!(innerWin as any).__hteLastRange) return;
         if (state.timer != null) innerWin.clearTimeout(state.timer);
         state.timer = innerWin.setTimeout(() => {
           state.timer = null;
@@ -3436,7 +3432,19 @@ async function doTranslate(
       syncToLocal === "local" ||
       syncToLocal === "zotero" ||
       needDictForAnnotation);
-  const dictWord = getPref("lemmaMode") === "lemma" ? toLemma(word) : word;
+  // 词典查询词形：目标为本地生词表/Zotero 笔记（主平台或同步至本地）时遵循
+  // 「词形选择(本地)」(lemmaModeLocal)，与主平台「词形选择」(lemmaMode) 相互独立。
+  const localLemmaActive =
+    getPref("wordbookPlatform") === "local" ||
+    getPref("wordbookPlatform") === "zotero" ||
+    syncToLocal === "local" ||
+    syncToLocal === "zotero";
+  const dictWord =
+    (localLemmaActive
+      ? (getPref("lemmaModeLocal") as string)
+      : (getPref("lemmaMode") as string)) === "lemma"
+      ? toLemma(word)
+      : word;
   const wordbookDictPromise =
     needFullDictForWordbook &&
     (getPref("translateEngine") !== "dict" || dictWord !== word)
@@ -5365,16 +5373,23 @@ export async function addWordToEudic(
   /** 例句原文（PDF 上下文句子）；成功加词后写入记忆 JSON ctx（M2）。 */
   contextLine?: string,
 ): Promise<boolean> {
-  // Lemmatise inflected forms to dictionary headwords before API call
-  // when lemmaMode is "lemma"; skip lemmatisation when "inflected".
+  // 词形还原：主平台（欧路）遵循「词形选择」(lemmaMode)；本地生词表 /
+  // Zotero 笔记（含同步至本地镜像）遵循「词形选择(本地)」(lemmaModeLocal)。
+  // 两者相互独立，分别由设置面板中各自的下拉框控制。
   const raw = getPref("lemmaMode") === "lemma" ? toLemma(word) : word;
+  const rawLocal =
+    getPref("lemmaModeLocal") === "lemma" ? toLemma(word) : word;
   // Remove sentence-case capitalization (e.g. "Subsequently" → "subsequently")
   // but preserve true acronyms / all-caps words (e.g. "NASA" stays "NASA").
-  const lemma =
-    word === word.toUpperCase() && word.length > 1 ? raw : raw.toLowerCase();
-  if (lemma !== word) {
+  const keepCase = (v: string) =>
+    word === word.toUpperCase() && word.length > 1 ? v : v.toLowerCase();
+  const lemma = keepCase(raw);
+  const lemmaLocal = keepCase(rawLocal);
+  if (lemma !== word || lemmaLocal !== word) {
     try {
-      Zotero.debug(`[hover-translate-eudic] lemmatise: "${word}" → "${lemma}"`);
+      Zotero.debug(
+        `[hover-translate-eudic] lemmatise: "${word}" → main="${lemma}", local="${lemmaLocal}"`,
+      );
     } catch {
       /* ignore */
     }
@@ -5456,7 +5471,7 @@ export async function addWordToEudic(
     // 重启 Zotero 后自动重试补全（见 localWordbook.retryFailedLocalWords）
     const hasResult = !!(translateResult && translateResult.trim());
     ok = await addWordToLocal({
-      word: lemma,
+      word: lemmaLocal,
       phon: phon || "",
       exp: translateResult || "",
       src,
@@ -5473,7 +5488,7 @@ export async function addWordToEudic(
     const hasResult = !!(translateResult && translateResult.trim());
     ok = await addWordToZoteroNote({
       title: getNoteTitle(),
-      word: lemma,
+      word: lemmaLocal,
       phon: phon || "",
       exp: translateResult || "",
       src,
@@ -5507,7 +5522,7 @@ export async function addWordToEudic(
         try {
           const hasResult = !!(translateResult && translateResult.trim());
           const params = {
-            word: lemma,
+            word: lemmaLocal,
             phon: phon || "",
             exp: translateResult || "",
             src,

@@ -22,6 +22,7 @@ import {
   loadMemory,
   mutateMemory,
   updateStreak,
+  introducedTodayCount,
   localDate,
   addDays,
   daysSince,
@@ -332,10 +333,16 @@ export function buildQueue(
     }
   }
 
-  // 新词数上限
+  // 新词数上限：扣除今日已引入的新词（Anki 式配额——每日新词数是全天上限，
+  // 背完一批后关闭再打开不会重新发满额新词）
   const finiteLimit = (value: number, fallback: number) =>
     Number.isFinite(value) ? Math.max(0, Math.floor(value)) : fallback;
-  const newLimited = news.slice(0, finiteLimit(prefs.dailyNew, 20));
+  const introduced = introducedTodayCount(memory);
+  const newAllowance = Math.max(
+    0,
+    finiteLimit(prefs.dailyNew, 20) - introduced,
+  );
+  const newLimited = news.slice(0, newAllowance);
   // 复习上限（Anki 式：仅截断复习队列，超出顺延）
   const reviewLimited = reviews.slice(0, finiteLimit(prefs.dailyLimit, 50));
 
@@ -417,6 +424,8 @@ function applyGrade(
     m.d = initDifficulty(rating);
     m.state = rating === "again" ? "learning" : "review";
     if (rating === "again") m.lapses += 1;
+    // 首次学习日：供每日新词配额扣减（背完 20 个后再开弹窗不发第二批新词）
+    m.firstStudyDay = today;
   } else if (rating === "again") {
     m.s = nextForgetStability(m.d, m.s || 1, r);
     m.d = nextDifficulty(m.d, "again");

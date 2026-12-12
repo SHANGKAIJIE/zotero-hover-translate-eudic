@@ -1884,6 +1884,34 @@ function replaceHintsInAnnotation(ann: any, translation: string): boolean {
  * 正文(text) 含离线提示标记 → 更新（body 模式下提示在 text 里）。
  * 修复：同一生词可能有多个注释（不同页码/位置），全部更新，不提前 return。
  */
+/**
+ * 全库注释的共享缓存（60s TTL）。此前 updateOfflineAnnotation 每成功重试
+ * 一个词就做一次全库注释搜索 + 数千次同步 Zotero.Items.get，retryOfflineAnnotations
+ * 也重复同样的同步扫描——启动重试时 O(词数 × 注释数) 的同步加载会阻塞主线程。
+ * 现在统一走一次 search + getAsync 批量加载，后续只做内存过滤。
+ */
+let allAnnotationsCache: { at: number; items: any[] } | null = null;
+const ALL_ANNOTATIONS_CACHE_MS = 60_000;
+
+async function getAllAnnotations(): Promise<any[]> {
+  if (
+    allAnnotationsCache &&
+    Date.now() - allAnnotationsCache.at < ALL_ANNOTATIONS_CACHE_MS
+  ) {
+    return allAnnotationsCache.items;
+  }
+  const search = new Zotero.Search();
+  search.addCondition("libraryID", "is", String(userLibID()));
+  search.addCondition("itemType", "is", "annotation");
+  const ids = await search.search();
+  const items = await Zotero.Items.getAsync(ids || []);
+  const anns = (items || []).filter(
+    (a: any) => a && a.itemType === "annotation",
+  );
+  allAnnotationsCache = { at: Date.now(), items: anns };
+  return anns;
+}
+
 async function updateOfflineAnnotation(
   word: string,
   translation: string,
@@ -1898,19 +1926,9 @@ async function updateOfflineAnnotation(
     }
   };
   try {
-    const search = new Zotero.Search();
-    search.addCondition("libraryID", "is", String(userLibID()));
-    search.addCondition("itemType", "is", "annotation");
-    const ids = await search.search();
+    const anns = await getAllAnnotations();
     let updated = 0;
-    for (const id of ids || []) {
-      let ann: any;
-      try {
-        ann = Zotero.Items.get(id);
-      } catch {
-        continue;
-      }
-      if (!ann || ann.itemType !== "annotation") continue;
+    for (const ann of anns) {
       const text = String(ann.annotationText || "");
       if (!annotationTextMatchesWord(text, word)) continue;
       if (!replaceHintsInAnnotation(ann, translation)) continue;
@@ -1969,21 +1987,10 @@ export async function retryOfflineAnnotations(): Promise<number> {
     }
   };
   try {
-    const search = new Zotero.Search();
-    search.addCondition("libraryID", "is", String(userLibID()));
-    search.addCondition("itemType", "is", "annotation");
-    const ids = await search.search();
-
-    // 收集所有含离线提示的注释
+    // 收集所有含离线提示的注释（共享缓存批量加载，避免逐条同步 get）
+    const anns = await getAllAnnotations();
     const pending: any[] = [];
-    for (const id of ids || []) {
-      let ann: any;
-      try {
-        ann = Zotero.Items.get(id);
-      } catch {
-        continue;
-      }
-      if (!ann || ann.itemType !== "annotation") continue;
+    for (const ann of anns) {
       const text = String(ann.annotationText || "");
       const comment = String(ann.annotationComment || "");
       if (OFFLINE_HINTS.some((h) => text.includes(h) || comment.includes(h))) {

@@ -61,6 +61,7 @@ async function testFsrsInitialState() {
       export function loadMemory() { return {}; }
       export async function mutateMemory(fn) { fn({ words:{}, stats:{ streak:0,lastStudyDay:'',todayCount:0,todayScores:{good:0,hard:0,again:0} } }); }
       export function updateStreak() {}
+      export function introducedTodayCount() { return 0; }
       export function localDate(d = new Date()) { return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
       export function addDays(date) { return date; }
       export function daysSince() { return 0; }

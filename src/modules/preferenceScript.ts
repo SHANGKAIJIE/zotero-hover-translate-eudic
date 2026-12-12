@@ -361,8 +361,11 @@ function updateTokenVisibility(win: Window) {
   const shanbayHint = $(`${ref}-shanbayExportHint`, win);
   if (shanbayHint) shanbayHint.hidden = platform !== "shanbay";
   const lemmaModeBox = $(`${ref}-lemmaModeBox`, win);
-  if (lemmaModeBox)
-    lemmaModeBox.hidden = platform === "maimemo" || platform === "shanbay";
+  // 主平台「词形选择」仅欧路显示；本地生词表/Zotero 笔记改用「词形选择(本地)」
+  if (lemmaModeBox) lemmaModeBox.hidden = platform !== "eudic";
+  const zoteroLemmaModeRow = $(`${ref}-zoteroLemmaModeRow`, win);
+  if (zoteroLemmaModeRow)
+    zoteroLemmaModeRow.hidden = platform !== "zotero";
   const localPathBox = $(`${ref}-localSavePathBox`, win);
   if (localPathBox) localPathBox.hidden = platform !== "local";
   const categoryRow = $(`${ref}-categoryRow`, win);

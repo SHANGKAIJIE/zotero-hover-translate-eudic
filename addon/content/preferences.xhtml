@@ -348,7 +348,33 @@
           />
           <button id="__addonRef__-chooseLocalDirBtn" data-l10n-id="pref-local-chooseDir" />
         </hbox>
+        <hbox align="center">
+          <label class="pref-label" data-l10n-id="pref-lemmaModeLocal" />
+          <menulist
+            id="zotero-prefpane-__addonRef__-localLemmaMode"
+            preference="lemmaModeLocal"
+          >
+            <menupopup>
+              <menuitem value="lemma" data-l10n-id="pref-lemmaMode-lemma" />
+              <menuitem value="inflected" data-l10n-id="pref-lemmaMode-inflected" />
+            </menupopup>
+          </menulist>
+        </hbox>
       </vbox>
+
+      <!-- Zotero 笔记平台：词形选择(本地)（与欧路平台的「词形选择」相互独立） -->
+      <hbox id="__addonRef__-zoteroLemmaModeRow" align="center" hidden="true">
+        <label class="pref-label" data-l10n-id="pref-lemmaModeLocal" />
+        <menulist
+          id="zotero-prefpane-__addonRef__-zoteroLemmaMode"
+          preference="lemmaModeLocal"
+        >
+          <menupopup>
+            <menuitem value="lemma" data-l10n-id="pref-lemmaMode-lemma" />
+            <menuitem value="inflected" data-l10n-id="pref-lemmaMode-inflected" />
+          </menupopup>
+        </menulist>
+      </hbox>
 
       <hbox id="__addonRef__-categoryRow" align="center">
         <label class="pref-label" data-l10n-id="pref-eudicCategory" id="__addonRef__-eudicCategoryLabel" />
@@ -416,7 +442,7 @@
           <label style="color: #888; font-style: italic; margin-left: 8px" data-l10n-id="pref-syncToLocal-hint" />
         </hbox>
 
-        <!-- syncToLocal=local：存储路径 + 词形选择(本地)（与生词本平台=本地生词表 同 pref 双向同步） -->
+        <!-- syncToLocal=local：存储路径 + 词形选择(本地)（lemmaModeLocal 独立于主平台词形选择 lemmaMode） -->
         <vbox id="__addonRef__-syncLocalPathBox" hidden="true">
           <hbox align="center">
             <label class="pref-label" data-l10n-id="pref-localSavePath" />
@@ -433,7 +459,7 @@
             <label class="pref-label" data-l10n-id="pref-lemmaModeLocal" />
             <menulist
               id="zotero-prefpane-__addonRef__-syncLocalLemmaMode"
-              preference="lemmaMode"
+              preference="lemmaModeLocal"
             >
               <menupopup>
                 <menuitem value="lemma" data-l10n-id="pref-lemmaMode-lemma" />
@@ -443,7 +469,7 @@
           </hbox>
         </vbox>
 
-        <!-- syncToLocal=zotero：笔记名称 + 打开笔记 + 词形选择(本地)（笔记名称固定「生词本」，与生词本平台=Zotero 笔记一致） -->
+        <!-- syncToLocal=zotero：笔记名称 + 打开笔记 + 词形选择(本地)（笔记名称固定「生词本」，lemmaModeLocal 独立） -->
         <vbox id="__addonRef__-syncZoteroBox" hidden="true">
           <hbox align="center">
             <label class="pref-label" data-l10n-id="pref-zoteroNoteName" />
@@ -462,7 +488,7 @@
             <label class="pref-label" data-l10n-id="pref-lemmaModeLocal" />
             <menulist
               id="zotero-prefpane-__addonRef__-syncZoteroLemmaMode"
-              preference="lemmaMode"
+              preference="lemmaModeLocal"
             >
               <menupopup>
                 <menuitem value="lemma" data-l10n-id="pref-lemmaMode-lemma" />

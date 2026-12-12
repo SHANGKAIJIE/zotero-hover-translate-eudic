@@ -44,7 +44,8 @@ pref("eudicLanguage", "en"); // en | fr | de | es
 pref("buttonShowScene", "both"); // both | hover | selection
 pref("wordButtonPosition", "right"); // left | right
 pref("addWordMode", "manual"); // manual | auto
-pref("lemmaMode", "lemma"); // lemma | inflected
+pref("lemmaMode", "lemma"); // lemma | inflected（云词本主平台，如欧路）
+pref("lemmaModeLocal", "lemma"); // lemma | inflected（本地生词表 / Zotero 笔记，与主平台相互独立）
 // 同步至本地（平台为欧路/扇贝/墨墨时显示）：不同步 / 本地生词表 / Zotero 笔记
 pref("syncToLocal", "none"); // "none" | "local" | "zotero"（默认不同步）
 

@@ -42,6 +42,7 @@ declare namespace _ZoteroTypes {
       "wordButtonPosition": string;
       "addWordMode": string;
       "lemmaMode": string;
+      "lemmaModeLocal": string;
       "syncToLocal": string;
       "enableTerminology": boolean;
       "terminologyPlatform": string;

@@ -45,6 +45,8 @@ export interface WordMemory {
   state: WordState;
   /** 上次评分。 */
   lastRating: ReciteRating | null;
+  /** 首次学习日（YYYY-MM-DD，新词首次评分时写入；用于扣减每日新词配额）。 */
+  firstStudyDay?: string;
   /** 例句原文（PDF 上下文句子，M2 加词时写入；空则词典例句兜底）。 */
   ctx?: string;
   /** 例句中实际命中的词形（加词时取词高亮命中的词，可能是变形词；用于精确高亮）。 */
@@ -199,18 +201,42 @@ function normalizeMemory(parsed: any): ReciteMemory {
   return memory;
 }
 
+/**
+ * 跨天归零今日统计（todayCount / todayScores）。
+ * 这些字段仅在 grade → updateStreak 时重置，若用户今天尚未评分就打开弹窗，
+ * loadMemory 会读到昨天的残留值（如「今日已背」显示昨天的数）。读取时提前
+ * 归零，保证弹窗初始快照正确；streak / lastStudyDay 由 updateStreak 维护，
+ * 这里不碰，避免破坏连续天数的 +1 判定。
+ */
+function rolloverDailyStats(m: ReciteMemory): void {
+  const today = localDate();
+  if (m.stats.lastStudyDay === today) return;
+  m.stats.todayCount = 0;
+  m.stats.todayScores = { good: 0, hard: 0, again: 0 };
+}
+
 /** 严格读取：不存在返回空记忆；存在但损坏/不可读必须抛错，禁止事务覆盖。 */
 async function loadMemoryStrictUnlocked(): Promise<ReciteMemory> {
   const file = getMemoryFile();
   const key = memoryFileKey(file);
   const signature = memoryFileSignature(file);
   const cached = memorySnapshots.get(key);
-  if (cached && signature && cached.signature === signature) return cloneMemory(cached.memory);
-  if (!file.exists()) return emptyMemory();
-  const raw = String((await Zotero.File.getContentsAsync(file)) || "");
-  const memory = normalizeMemory(JSON.parse(raw));
-  const nextSignature = memoryFileSignature(file);
-  if (nextSignature) memorySnapshots.set(key, { memory: cloneMemory(memory), signature: nextSignature });
+  let memory: ReciteMemory;
+  if (cached && signature && cached.signature === signature) {
+    memory = cloneMemory(cached.memory);
+  } else if (!file.exists()) {
+    memory = emptyMemory();
+  } else {
+    const raw = String((await Zotero.File.getContentsAsync(file)) || "");
+    memory = normalizeMemory(JSON.parse(raw));
+    const nextSignature = memoryFileSignature(file);
+    if (nextSignature)
+      memorySnapshots.set(key, {
+        memory: cloneMemory(memory),
+        signature: nextSignature,
+      });
+  }
+  rolloverDailyStats(memory);
   return memory;
 }
 
@@ -361,6 +387,17 @@ export function todayDueCount(m: ReciteMemory): number {
   for (const key in m.words) {
     const w = m.words[key];
     if (w && w.state !== "new" && w.due <= today) n++;
+  }
+  return n;
+}
+
+/** 今日已引入的新词数（firstStudyDay === today），供每日新词配额扣减（Anki 式）。 */
+export function introducedTodayCount(m: ReciteMemory): number {
+  const today = localDate();
+  let n = 0;
+  for (const key in m.words) {
+    const w = m.words[key];
+    if (w && w.firstStudyDay === today) n++;
   }
   return n;
 }

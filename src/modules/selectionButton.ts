@@ -234,8 +234,14 @@ function onRenderTextSelectionPopup(event: any) {
             getPref("enableAnnotationTranslate")))
       ) {
         try {
+          // 词典查询词形：本地/Zotero 目标走「词形选择(本地)」，注释等其余场景走「词形选择」
           const dictWord =
-            getPref("lemmaMode") === "lemma"
+            (platform === "local" ||
+              platform === "zotero" ||
+              syncToLocal === "local" ||
+              syncToLocal === "zotero"
+              ? (getPref("lemmaModeLocal") as string)
+              : (getPref("lemmaMode") as string)) === "lemma"
               ? toLemma(selectedText)
               : selectedText;
           (globalThis as any).Zotero?.debug?.(
@@ -512,8 +518,14 @@ function onRenderTextSelectionPopup(event: any) {
             (getPref("enableAnnotationSync") &&
               getPref("enableAnnotationTranslate")))
         ) {
+          // 词典查询词形：本地/Zotero 目标走「词形选择(本地)」，注释等其余场景走「词形选择」
           const dictWord =
-            getPref("lemmaMode") === "lemma"
+            (platform === "local" ||
+              platform === "zotero" ||
+              syncToLocal === "local" ||
+              syncToLocal === "zotero"
+              ? (getPref("lemmaModeLocal") as string)
+              : (getPref("lemmaMode") as string)) === "lemma"
               ? toLemma(selectedText)
               : selectedText;
           (globalThis as any).Zotero?.debug?.(
