@@ -577,7 +577,11 @@ async function testSelectionAddWordShortcut() {
     },
   };
   const handlers = [];
+  const appWin = {};
+  const rawKeyWin = { parent: appWin };
   const keyWin = {
+    wrappedJSObject: rawKeyWin,
+    parent: appWin,
     addEventListener(type, handler) {
       if (type === "keydown") handlers.push(handler);
     },
@@ -618,19 +622,41 @@ async function testSelectionAddWordShortcut() {
     "a selection button attached after registration must be shortcut-clickable",
   );
   assert.equal(event.prevented, true);
-  btn.ownerDocument = { defaultView: {} };
+  // Zotero dispatches selection events through wrappedJSObject. The button's
+  // raw content window and the listener's chrome wrapper can represent the
+  // same native window while failing a raw === comparison.
+  btn.ownerDocument = { defaultView: rawKeyWin };
   handlers[0]({ ...event, prevented: undefined });
-  assert.equal(clicks, 1, "another Reader's active button must not be clicked");
+  assert.equal(
+    clicks,
+    2,
+    "chrome/content wrappers of the same Reader window must be equivalent",
+  );
+  // The selection popup and the key listener can also be in different frames
+  // of the same Reader, so normalize every step of the parent chain.
+  btn.ownerDocument = { defaultView: { parent: rawKeyWin } };
+  handlers[0]({ ...event, prevented: undefined });
+  assert.equal(
+    clicks,
+    3,
+    "a selection popup in the same Reader hierarchy must be shortcut-clickable",
+  );
+  // Reader tabs can share the same top-level Zotero window. Their popup
+  // hierarchies must nevertheless remain isolated from one another.
+  const otherReaderWin = { parent: appWin };
+  btn.ownerDocument = { defaultView: { parent: otherReaderWin } };
+  handlers[0]({ ...event, prevented: undefined });
+  assert.equal(clicks, 3, "another Reader's active button must not be clicked");
   btn.ownerDocument = { defaultView: keyWin };
   handlers[0]({
     ...event,
     prevented: undefined,
     target: { nodeType: 1, closest: () => ({ contenteditable: "plaintext-only" }) },
   });
-  assert.equal(clicks, 1, "editable plaintext-only targets must suppress shortcuts");
+  assert.equal(clicks, 3, "editable plaintext-only targets must suppress shortcuts");
   mod.setActiveAddBtn(null);
   handlers[0](event);
-  assert.equal(clicks, 1, "cleared active button must not receive a shortcut");
+  assert.equal(clicks, 3, "cleared active button must not receive a shortcut");
   uninstall();
   delete globalThis.Zotero;
 }

@@ -1212,7 +1212,7 @@ async function attachToReader(reader: _ZoteroTypes.ReaderInstance) {
     });
     // 加词/发音快捷键：独立 capture 监听（命中后 activeBtn.click()，不干扰现有 onKeyDown）。
     try {
-      offs.push(installAddWordShortcut(win));
+      offs.push(installAddWordShortcut(win, innerWin));
     } catch {
       /* ignore */
     }

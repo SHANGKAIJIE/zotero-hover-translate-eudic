@@ -92,12 +92,44 @@ export function getActiveAddBtn(): HTMLButtonElement | null {
 
 /* --------------------------- shortcut listener --------------------------- */
 
+/** Unwrap Firefox chrome/content wrappers before comparing window identity. */
+function unwrapWindow(win: Window): Window {
+  try {
+    return ((win as any).wrappedJSObject ?? win) as Window;
+  } catch {
+    return win;
+  }
+}
+
+/** True when `candidate` is the Reader window or one of its nested frames. */
+function isWindowInReader(candidate: Window, readerRoot: Window): boolean {
+  const root = unwrapWindow(readerRoot);
+  let current: Window | null = unwrapWindow(candidate);
+  const visited = new Set<Window>();
+  while (current && !visited.has(current)) {
+    if (current === root) return true;
+    visited.add(current);
+    try {
+      const parent: Window | null = current.parent;
+      if (!parent || parent === current) break;
+      current = unwrapWindow(parent);
+    } catch {
+      break;
+    }
+  }
+  return false;
+}
+
 /**
  * Install a keydown (capture) listener on `win` that triggers the active
  * add-word button when the configured shortcut is pressed.
+ * @param readerRoot outer Reader window shared by its PDF and popup frames.
  * @returns cleanup function.
  */
-export function installAddWordShortcut(win: Window): () => void {
+export function installAddWordShortcut(
+  win: Window,
+  readerRoot: Window = win,
+): () => void {
   const handler = (ev: KeyboardEvent) => {
     try {
       const raw = getPref("addWordShortcut") as string;
@@ -107,7 +139,11 @@ export function installAddWordShortcut(win: Window): () => void {
       if (isEditableEventTarget(ev.target)) return; // typing in inputs
       if (!activeBtn || !activeBtn.isConnected) return; // popup gone
       const buttonWin = activeBtn.ownerDocument?.defaultView;
-      if (buttonWin && buttonWin !== win) return; // another Reader window
+      // The selection popup may live in the outer Reader document while the
+      // key event comes from its nested PDF frame. Compare Reader ancestry,
+      // not raw window identity; sibling Readers under one Zotero window stay
+      // isolated.
+      if (buttonWin && !isWindowInReader(buttonWin, readerRoot)) return;
       ev.preventDefault();
       ev.stopPropagation();
       activeBtn.click();
